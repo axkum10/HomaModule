@@ -1,69 +1,34 @@
 // SPDX-License-Identifier: BSD-2-Clause OR GPL-2.0+
 
-/* This file implements GSO (Generic Segmentation Offload) and GRO (Generic
- * Receive Offload) for Homa.
- */
+/* This file implements GRO (Generic Receive Offload) for Homa. */
 
 #include "homa_impl.h"
 #include "homa_offload.h"
 #include "homa_qdisc.h"
+#include "homa_udp_tunnel.h"
 
 DEFINE_PER_CPU(struct homa_offload_core, homa_offload_core);
 
 #define CORES_TO_CHECK 4
 
-static const struct net_offload homa_offload = {
-	.callbacks = {
-		.gso_segment	=	homa_gso_segment,
-		.gro_receive	=	homa_gro_receive,
-		.gro_complete	=	homa_gro_complete,
-	},
-};
-
 /**
- * homa_offload_init() - Invoked to enable GRO and GSO. Typically invoked
- * when the Homa module loads.
- * Return: nonzero means error.
+ * homa_offload_init() - Initializes GRO state. Typically invoked when the
+ * Homa module loads.
  */
-int homa_offload_init(void)
+void homa_offload_init(void)
 {
-	int i, res1, res2;
+	int i;
 
-	for (i = 0; i < nr_cpu_ids; i++) {
+	for_each_possible_cpu(i) {
 		struct homa_offload_core *offload_core;
 		int j;
 
 		offload_core = &per_cpu(homa_offload_core, i);
-		offload_core->last_active = 0;
-		offload_core->last_gro = 0;
-		atomic_set(&offload_core->softirq_backlog, 0);
-		offload_core->softirq_offset = 0;
+		memset(offload_core, 0, sizeof(*offload_core));
 		offload_core->gen3_softirq_cores[0] = i ^ 1;
 		for (j = 1; j < NUM_GEN3_SOFTIRQ_CORES; j++)
 			offload_core->gen3_softirq_cores[j] = -1;
-		offload_core->last_app_active = 0;
-		offload_core->held_skb = NULL;
-		offload_core->held_bucket = 0;
 	}
-
-	res1 = inet_add_offload(&homa_offload, IPPROTO_HOMA);
-	res2 = inet6_add_offload(&homa_offload, IPPROTO_HOMA);
-
-	return res1 ? res1 : res2;
-}
-
-/**
- * homa_offload_end() - Disables GRO and GSO for Homa; typically invoked
- * during Homa module unloading.
- *
- * Return: nonzero means error.
- */
-int homa_offload_end(void)
-{
-	int res2 = inet6_del_offload(&homa_offload, IPPROTO_HOMA);
-	int res1 = inet_del_offload(&homa_offload, IPPROTO_HOMA);
-
-	return res1 ? res1 : res2;
 }
 
 /**
@@ -76,20 +41,58 @@ int homa_offload_end(void)
  */
 void homa_set_softirq_cpu(struct sk_buff *skb, int cpu)
 {
+#if LINUX_VERSION_CODE < KERNEL_VERSION(7, 1, 0)
 	struct rps_sock_flow_table *sock_flow_table;
-	int hash;
+	u32 hash, index;
 
 	rcu_read_lock();
 	sock_flow_table = rcu_dereference(net_hotdata.rps_sock_flow_table);
 	if (sock_flow_table) {
 		hash = cpu + net_hotdata.rps_cpu_mask + 1;
-		if (sock_flow_table->ents[hash] != hash) {
-			sock_flow_table = rcu_dereference(net_hotdata.rps_sock_flow_table);
-			sock_flow_table->ents[hash] = hash;
-		}
+		index = hash & sock_flow_table->mask;
+		if (READ_ONCE(sock_flow_table->ents[index]) != hash)
+			WRITE_ONCE(sock_flow_table->ents[index], hash);
 		__skb_set_sw_hash(skb, hash, false);
 	}
 	rcu_read_unlock();
+#else
+	struct rps_sock_flow_table *sock_flow_table;
+	u32 table_index, hash, mask;
+	rps_tag_ptr tagptr;
+
+	rcu_read_lock();
+	tagptr = READ_ONCE(net_hotdata.rps_sock_flow_table);
+	sock_flow_table = rps_tag_to_table(tagptr);
+
+	if (sock_flow_table) {
+		mask = rps_tag_to_mask(tagptr);
+
+		/* Directing a packet to a given CPU works as follows:
+		 * - One entry in the flow table is used for each target
+		 *   CPU (not each flow, as is the normal usage!). This
+		 *   minimizes consumption of flow table entries and
+		 *   maximizes cache hits.
+		 * - The first entries in the flow table are used for
+		 *   this purpose.
+		 * - The hash stored in the skb is the desired cpu (entry index)
+		 *   plus the size of the flow table. This ensures that the
+		 *   hash is never zero (which would mean "no hash").
+		 * - The contents of the flow table entry must be the same
+		 *   as the hash. The low-order bits will be used as cpu,
+		 *   and get_rps_cpu checks the high-order bits to make
+		 *   sure they match the hash.
+		 */
+		hash = cpu + mask + 1;
+		table_index = hash & mask;
+
+		if (READ_ONCE(sock_flow_table[table_index].ent) != hash)
+			WRITE_ONCE(sock_flow_table[table_index].ent, hash);
+		__skb_set_sw_hash(skb, hash, false);
+		tt_record3("homa_set_softirq_cpu set value 0x%x for flow table entry 0x%x, mask 0x%x",
+			   hash, table_index, mask);
+	}
+	rcu_read_unlock();
+#endif
 }
 
 /**
@@ -125,60 +128,24 @@ void homa_send_ipis(void)
 }
 
 /**
- * homa_gso_segment() - Split up a large outgoing Homa packet (larger than MTU)
- * into multiple smaller packets.
- * @skb:       Packet to split.
- * @features:  Passed through to skb_segment.
- * Return: A list of packets, or NULL if for the packet couldn't be split.
- */
-struct sk_buff *homa_gso_segment(struct sk_buff *skb,
-				 netdev_features_t features)
-{
-	struct sk_buff *segs;
-
-	tt_record2("homa_gso_segment invoked, frags %d, headlen %d",
-		   skb_shinfo(skb)->nr_frags, skb_headlen(skb));
-
-	/* This is needed to separate header info (which is replicated
-	 * in each segment) from data, which is divided among the segments.
-	 */
-	__skb_pull(skb, sizeof(struct homa_data_hdr)
-			- sizeof(struct homa_seg_hdr));
-	segs = skb_segment(skb, features);
-
-	/* Set incrementing ids in each of the segments (mimics behavior
-	 * of Mellanox NICs and other segmenters).
-	 */
-	if (ip_hdr(segs)->version == 4) {
-		struct sk_buff *seg;
-		int i = 0;
-
-		for (seg = segs; seg; seg = seg->next) {
-			ip_hdr(seg)->id = htons(i);
-			i++;
-		}
-	}
-
-	tt_record("homa_gso_segment returning");
-	return segs;
-}
-
-/**
  * homa_gro_receive() - Invoked for each input packet at a very low
  * level in the stack to perform GRO. However, this code does GRO in an
  * unusual way: it simply aggregates all packets targeted to a particular
  * destination port, so that the entire bundle can get through the networking
  * stack in a single traversal.
+ * @sk:         UDP tunneling socket that received @skb.
  * @held_list:  Pointer to header for list of packets that are being
  *              held for possible GRO merging. Note: this list contains
  *              only packets matching a given hash.
  * @skb:        The newly arrived packet.
  *
- * Return: If the return value is non-NULL, it refers to an skb in
- * gro_list. The skb will be removed from the list by the caller and
- * passed up the stack immediately.
+ * Return: NULL or ERR_PTR(-EINPROGRESS). NULL means that @skb still
+ * belongs to the caller (it has been merged into a held packet, or must
+ * be passed up immediately, or should be held). ERR_PTR(-EINPROGRESS)
+ * means that this function has taken @skb (e.g. discarded it or passed
+ * it up the stack) and the caller must not use it again.
  */
-struct sk_buff *homa_gro_receive(struct list_head *held_list,
+struct sk_buff *homa_gro_receive(struct sock *sk, struct list_head *held_list,
 				 struct sk_buff *skb)
 {
 	/* This function will do one of the following things:
@@ -199,23 +166,40 @@ struct sk_buff *homa_gro_receive(struct list_head *held_list,
 	u64 *softirq_cycles_metric;
 	struct sk_buff *held_skb;
 	u64 now = homa_clock();
+	int held_bucket;
 	int priority;
 	u32 saddr;
 	u32 hash;
 	int busy;
 
-	if (!homa_make_header_avl(skb))
-		tt_record("homa_gro_receive couldn't pull enough data from packet");
+	if (!homa_make_header_avl(skb)) {
+		tt_record2("homa_gro_receive couldn't access packet header, packet length %d, type %d",
+			   skb->len - ((u8 *)homa_header(skb) - skb->data),
+			   ((struct homa_common_hdr *)homa_header(skb))->type);
+		kfree_skb_reason(skb, SKB_DROP_REASON_PKT_TOO_SMALL);
+		return ERR_PTR(-EINPROGRESS);
+	}
+
+	/* Drop packets that have no UDP checksum. UDP GRO accepts them, and
+	 * packets merged here never reach the UDP receive code (which accepts
+	 * them anyway for IPv4).
+	 */
+	if (!udp_hdr(skb)->check) {
+		kfree_skb_reason(skb, SKB_DROP_REASON_UDP_CSUM);
+		return ERR_PTR(-EINPROGRESS);
+	}
+	if (NAPI_GRO_CB(skb)->flush)
+		return NULL;
 
 	// if (homa_drop_packet(homa)) {
 	// 	kfree_skb(skb);
 	// 	return ERR_PTR(-EINPROGRESS);
 	// }
 
-	h_new = (struct homa_data_hdr *)skb_transport_header(skb);
+	h_new = homa_header(skb);
 	offload_core = &per_cpu(homa_offload_core, smp_processor_id());
-	busy = (now - offload_core->last_gro) < homa->gro_busy_cycles;
-	offload_core->last_active = now;
+	busy = (now - READ_ONCE(offload_core->last_gro)) < homa->gro_busy_cycles;
+	WRITE_ONCE(offload_core->last_active, now);
 	if (skb_is_ipv6(skb)) {
 		priority = ipv6_hdr(skb)->priority;
 		saddr = ntohl(ipv6_hdr(skb)->saddr.in6_u.u6_addr32[3]);
@@ -227,7 +211,7 @@ struct sk_buff *homa_gro_receive(struct list_head *held_list,
 	if (h_new->common.type == DATA) {
 		tt_record4("homa_gro_receive got packet from 0x%x id %llu, offset %d, priority %d",
 			   saddr, homa_local_id(h_new->common.sender_id),
-			   ntohl(h_new->seg.offset), priority);
+			   ntohl(h_new->offset), priority);
 		if (homa_data_len(skb) == ntohl(h_new->msg_length) &&
 		    (homa->gro_policy & HOMA_GRO_SHORT_BYPASS) &&
 		    !busy) {
@@ -250,10 +234,6 @@ struct sk_buff *homa_gro_receive(struct list_head *held_list,
 			goto bypass;
 		}
 #ifndef __STRIP__ /* See strip.py */
-	} else if (h_new->common.type == START_MSG) {
-		tt_record3("homa_gro_receive got START_MSG from 0x%x, id %llu, msg_length %d",
-			   saddr, homa_local_id(h_new->common.sender_id),
-			   ntohl(((struct homa_start_msg_hdr *)h_new)->msg_length));
 	} else {
 		tt_record4("homa_gro_receive got packet from 0x%x id %llu, type 0x%x, priority %d",
 			   saddr, homa_local_id(h_new->common.sender_id),
@@ -268,7 +248,17 @@ struct sk_buff *homa_gro_receive(struct list_head *held_list,
 	 * core added a Homa packet (if there is such a list).
 	 */
 	hash = skb_get_hash_raw(skb) & (GRO_HASH_BUCKETS - 1);
-	if (offload_core->held_skb) {
+
+	/* For safety under PREEMPT_RT, must snapshot held_skb and
+	 * held_bucket once at the beginning. On PREEMPT_RT, another task
+	 * on this core could change them at any time. That is harmless,
+	 * because the hint is only trusted after it is found on our own
+	 * list, but we need to make sure that we use the same bucket
+	 * throughout the code below.
+	 */
+	held_skb = READ_ONCE(offload_core->held_skb);
+	held_bucket = READ_ONCE(offload_core->held_bucket);
+	if (held_skb) {
 		/* Reverse-engineer the location of the gro_node, so we
 		 * can verify that held_skb is still valid.
 		 */
@@ -281,30 +271,31 @@ struct sk_buff *homa_gro_receive(struct list_head *held_list,
 		struct gro_node *gro_node = container_of(gro_list,
 				struct gro_node, hash[hash]);
 #endif
+		struct sk_buff *bucket_skb;
 
-		/* Must verify that offload_core->held_skb points to a packet on
-		 * the list, and that the packet is a Homa packet.
+		/* Must verify that offload_core->held_skb points to a packet
+		 * on the bucket's list, and that the packet is a Homa packet.
 		 * homa_gro_complete isn't always invoked before removing
 		 * packets from the list, so offload_core->held_skb could be a
 		 * dangling pointer (or the skb could have been reused for
 		 * some other protocol).
 		 */
-		list_for_each_entry(held_skb,
+		list_for_each_entry(bucket_skb,
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 15, 0)
-				    &napi->gro_hash[offload_core->held_bucket].list,
+				    &napi->gro_hash[held_bucket].list,
 #else
-				    &gro_node->hash[offload_core->held_bucket].list,
+				    &gro_node->hash[held_bucket].list,
 #endif
 				    list) {
 			int protocol;
 
-			if (held_skb != offload_core->held_skb)
+			if (bucket_skb != held_skb)
 				continue;
 			if (skb_is_ipv6(held_skb))
 				protocol = ipv6_hdr(held_skb)->nexthdr;
 			else
 				protocol = ip_hdr(held_skb)->protocol;
-			if (protocol != IPPROTO_HOMA) {
+			if (!homa_is_homa(held_skb, protocol)) {
 				tt_record3("homa_gro_receive held_skb 0x%0x%0x isn't Homa: protocol %d",
 					   tt_hi(held_skb), tt_lo(held_skb),
 					   protocol);
@@ -334,20 +325,20 @@ struct sk_buff *homa_gro_receive(struct list_head *held_list,
 				 * pushes it upward.
 				 */
 				skb_list_del_init(held_skb);
-				homa_gro_complete(held_skb, 0);
-				netif_receive_skb(held_skb);
-				homa_send_ipis();
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 15, 0)
-				napi->gro_hash[offload_core->held_bucket].count--;
-				if (napi->gro_hash[offload_core->held_bucket].count == 0)
-					__clear_bit(offload_core->held_bucket,
+				napi->gro_hash[held_bucket].count--;
+				if (napi->gro_hash[held_bucket].count == 0)
+					__clear_bit(held_bucket,
 						    &napi->gro_bitmask);
 #else
-				gro_node->hash[offload_core->held_bucket].count--;
-				if (gro_node->hash[offload_core->held_bucket].count == 0)
-					__clear_bit(offload_core->held_bucket,
+				gro_node->hash[held_bucket].count--;
+				if (gro_node->hash[held_bucket].count == 0)
+					__clear_bit(held_bucket,
 						    &gro_node->bitmask);
 #endif
+				homa_gro_complete(sk, held_skb, 0);
+				netif_receive_skb(held_skb);
+				homa_send_ipis();
 				result = ERR_PTR(-EINPROGRESS);
 			}
 			goto done;
@@ -369,7 +360,7 @@ struct sk_buff *homa_gro_receive(struct list_head *held_list,
 
 done:
 	homa_qdisc_pacer_check(homa);
-	offload_core->last_gro = homa_clock();
+	WRITE_ONCE(offload_core->last_gro, homa_clock());
 	return result;
 
 bypass:
@@ -378,11 +369,11 @@ bypass:
 	 */
 	softirq_cycles_metric = &homa_metrics_per_cpu()->softirq_cycles;
 	saved_softirq_metric = *softirq_cycles_metric;
-	homa_softirq(skb);
+	homa_softirq(sk, skb);
 	softirq_cycles = *softirq_cycles_metric - saved_softirq_metric;
 	*softirq_cycles_metric = saved_softirq_metric;
 	INC_METRIC(bypass_softirq_cycles, softirq_cycles);
-	offload_core->last_gro = homa_clock();
+	WRITE_ONCE(offload_core->last_gro, homa_clock());
 
 	/* This return value indicates that we have freed skb. */
 	return ERR_PTR(-EINPROGRESS);
@@ -399,15 +390,41 @@ bypass:
  */
 void homa_gro_gen2(struct homa *homa, struct sk_buff *skb)
 {
-	/* Scan the next several cores in order after the current core,
-	 * trying to find one that is not already busy with SoftIRQ processing,
-	 * and that doesn't appear to be active with NAPI/GRO processing
-	 * either. If there is no such core, just rotate among the next
-	 * cores. See balance.txt for overall design information on load
-	 * balancing.
+	/* The goal of this function is to choose a core for SoftIRQ
+	 * processing in a way that avoids contention for SoftIRQ cores.
+	 * If the load is light it might be possible to reuse a single
+	 * core over and over (this would be advantageous because it minimizes
+	 * cache misses).  Under high load work will need to be distributed
+	 * across multiple cores to avoid hotspots.
+	 *
+	 * This function scans the next several cores after the GRO core
+	 * (in ascending circular order of cores) and picks the first one
+	 * that satisfies the following conditions:
+	 * - Never use the GRO core itself: if a large message is being
+	 *   received, the GRO core will already be busy handling that
+	 *   message, so put SoftIRQ somewhere else.
+	 * - Avoid other cores that have done GRO processing recently, for the
+	 *   same reason.
+	 * - Avoid cores that currently have SoftIRQ work pending. If we
+	 *   overload a core with SoftIRQ processing it may not be able to
+	 *   keep up with completion events for Tx skbs; this can cause
+	 *   the pacer to think the NIC queues are backed up and stop
+	 *   transmitting packets. Thus, under load we will alternate among
+	 *   several SoftIRQ cores.
+	 * If none of the candidate cores satisfies all of the conditions,
+	 * pick an arbitrary core in a fashion that rotates among them (the
+	 * goal here is to spread the load across all of the candidates
+	 * to minimize the degree of overload).
+	 *
+	 * The greatest disadvantage of this approach is the sequential
+	 * scan of cores, which means that the groups for different GRO
+	 * cores overlap. If there happens to be heavy traffic on a few
+	 * adjacent GRO cores, their SoftIRQ cores may become overloaded.
+	 * In a more perfect world the SoftIRQ groups would be chosen so
+	 * that no two GRO cores overlap in more than one of their SoftIRQ
+	 * choices.
 	 */
-	struct homa_data_hdr *h =
-			(struct homa_data_hdr *)skb_transport_header(skb);
+	struct homa_data_hdr *h = homa_header(skb);
 	struct homa_offload_core *offload_core;
 	int this_core = smp_processor_id();
 	int candidate = this_core;
@@ -419,13 +436,13 @@ void homa_gro_gen2(struct homa *homa, struct sk_buff *skb)
 		if (unlikely(candidate >= nr_cpu_ids))
 			candidate = 0;
 		offload_core = &per_cpu(homa_offload_core, candidate);
-		if (atomic_read(&offload_core->softirq_backlog)  > 0)
+		if ((READ_ONCE(offload_core->last_gro) + homa->busy_cycles) > now)
 			continue;
-		if ((offload_core->last_gro + homa->busy_cycles) > now)
+		if (homa_softirq_pending(candidate))
 			continue;
 		tt_record3("homa_gro_gen2 chose core %d for id %d offset %d",
 			   candidate, homa_local_id(h->common.sender_id),
-			   ntohl(h->seg.offset));
+			   ntohl(h->offset));
 		break;
 	}
 	if (i <= 0) {
@@ -443,9 +460,9 @@ void homa_gro_gen2(struct homa *homa, struct sk_buff *skb)
 			candidate -= nr_cpu_ids;
 		tt_record3("homa_gro_gen2 chose core %d for id %d offset %d (all cores busy)",
 			   candidate, homa_local_id(h->common.sender_id),
-			   ntohl(h->seg.offset));
+			   ntohl(h->offset));
 	}
-	atomic_inc(&per_cpu(homa_offload_core, candidate).softirq_backlog);
+
 	homa_set_softirq_cpu(skb, candidate);
 }
 
@@ -460,11 +477,30 @@ void homa_gro_gen2(struct homa *homa, struct sk_buff *skb)
  */
 void homa_gro_gen3(struct homa *homa, struct sk_buff *skb)
 {
-	/* See balance.txt for overall design information on the Gen3
-	 * load balancer.
+	/* The overall strategy behind the Gen3 load balancer is as follows:
+	 * - The number of channels is reduced, so that only 1/4 of the cores
+	 *   do NAPI/GRO processing. This appears to be sufficient capacity
+	 *   to avoid overloads on any of the NAPI/GRO cores.
+	 * - Each NAPI/GRO core has 3 other cores (statically assigned) that
+	 *   it can use for SoftIRQ processing. The SoftIRQ core groups for
+	 *   different NAPI/GRO cores do not overlap. This means that SoftIRQ
+	 *   and GRO will never happen simultaneously on the same core, and
+	 *   there will be no conflicts between the SoftIRQ groups of different
+	 *   NAPI/GRO cores.
+	 * - When an application thread is using Homa actively on a core, the
+	 *   core is marked as "busy". When GRO selects a SoftIRQ core, it
+	 *   attempts to avoid cores that are busy with application threads.
+	 *   If there is a choice of un-busy cores, GRO will try to reuse a
+	 *   single SoftIRQ over and over.
+	 *
+	 * Gen3 was implemented in November of 2023; initial performance
+	 * measurements indicate that it is about the same as Gen2 (slightly
+	 * worse for W2 and W3, slightly better for W5). Gen3 performance on
+	 * W3 appears highly variable: P99 latency can vary by 5-10x from run
+	 * to run; as of December 2023 the reasons for this have not been
+	 * determined.
 	 */
-	struct homa_data_hdr *h =
-			(struct homa_data_hdr *)skb_transport_header(skb);
+	struct homa_data_hdr *h = homa_header(skb);
 	u64 now, busy_time;
 	int *candidates;
 	int i, core;
@@ -487,10 +523,10 @@ void homa_gro_gen3(struct homa *homa, struct sk_buff *skb)
 		}
 	}
 	homa_set_softirq_cpu(skb, core);
-	per_cpu(homa_offload_core, core).last_active = now;
+	WRITE_ONCE(per_cpu(homa_offload_core, core).last_active, now);
 	tt_record4("homa_gro_gen3 chose core %d for id %d, offset %d, delta %d",
 		   core, homa_local_id(h->common.sender_id),
-		   ntohl(h->seg.offset),
+		   ntohl(h->offset),
 		   now - per_cpu(homa_offload_core, core).last_app_active);
 	INC_METRIC(gen3_handoffs, 1);
 	if (core != candidates[0])
@@ -500,25 +536,28 @@ void homa_gro_gen3(struct homa *homa, struct sk_buff *skb)
 /**
  * homa_gro_complete() - This function is invoked just before a packet that
  * was held for GRO processing is passed up the network stack, in case the
- * protocol needs to do some cleanup on the merged packet. Right now there
- * is nothing to do.
+ * protocol needs to do some cleanup on the merged packet.
+ * @sk:      UDP tunneling socket that received @skb; not used.
  * @skb:     The packet for which GRO processing is now finished.
- * @hoffset: Offset within the packet of the transport header.
+ * @hoffset: Offset within the packet of the Homa header (not used).
  *
  * Return:   Always returns 0, signifying success.
  */
-int homa_gro_complete(struct sk_buff *skb, int hoffset)
+int homa_gro_complete(struct sock *sk, struct sk_buff *skb, int hoffset)
 {
-	struct homa_data_hdr *h =
-			(struct homa_data_hdr *)skb_transport_header(skb);
 	struct homa *homa = homa_net(dev_net(skb->dev))->homa;
+	struct homa_data_hdr *h = homa_header(skb);
 
 	// tt_record4("homa_gro_complete type %d, id %d, offset %d, count %d",
 	//		h->common.type, homa_local_id(h->common.sender_id),
-	//		ntohl(h->seg.offset),
+	//		ntohl(h->offset),
 	//		NAPI_GRO_CB(skb)->count);
 
 	per_cpu(homa_offload_core, smp_processor_id()).held_skb = NULL;
+
+	/* skb->len excludes the frag_list packets, so skb can't be GSO. */
+	skb_shinfo(skb)->gso_size = 0;
+
 	if (homa->gro_policy & HOMA_GRO_GEN3) {
 		homa_gro_gen3(homa, skb);
 	} else if (homa->gro_policy & HOMA_GRO_GEN2) {
@@ -541,7 +580,7 @@ int homa_gro_complete(struct sk_buff *skb, int hoffset)
 			core++;
 			if (unlikely(core >= nr_cpu_ids))
 				core = 0;
-			last_active = per_cpu(homa_offload_core, core).last_active;
+			last_active = READ_ONCE(per_cpu(homa_offload_core, core).last_active);
 			if (last_active < best_time) {
 				best_time = last_active;
 				best = core;
@@ -550,7 +589,7 @@ int homa_gro_complete(struct sk_buff *skb, int hoffset)
 		homa_set_softirq_cpu(skb, best);
 		tt_record3("homa_gro_complete chose core %d for id %d offset %d with IDLE policy",
 			   best, homa_local_id(h->common.sender_id),
-			   ntohl(h->seg.offset));
+			   ntohl(h->offset));
 	} else if (homa->gro_policy & HOMA_GRO_NEXT) {
 		/* Use the next core (in circular order) to handle the
 		 * SoftIRQ processing.
@@ -562,7 +601,7 @@ int homa_gro_complete(struct sk_buff *skb, int hoffset)
 		homa_set_softirq_cpu(skb, target);
 		tt_record3("homa_gro_complete chose core %d for id %d offset %d with NEXT policy",
 			   target, homa_local_id(h->common.sender_id),
-			   ntohl(h->seg.offset));
+			   ntohl(h->offset));
 	}
 
 	return 0;

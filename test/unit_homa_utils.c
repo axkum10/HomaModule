@@ -3,6 +3,7 @@
 #include "homa_impl.h"
 #include "homa_peer.h"
 #include "homa_sock.h"
+#include "homa_udp_tunnel.h"
 #define KSELFTEST_NOT_MAIN 1
 #include "kselftest_harness.h"
 #include "ccutils.h"
@@ -115,6 +116,26 @@ TEST_F(homa_utils, homa_destroy)
 	homa_destroy(&homa2);
 }
 
+TEST_F(homa_utils, homa_net_init__basics)
+{
+	struct homa_net fresh;
+
+	ASSERT_EQ(0, homa_net_init(&fresh, &self->homa, &mock_nets[1]));
+	EXPECT_EQ(&self->homa, fresh.homa);
+	EXPECT_EQ(HOMA_MIN_DEFAULT_PORT - 1, fresh.prev_default_port);
+	EXPECT_NE(NULL, fresh.udp4);
+	EXPECT_NE(NULL, fresh.udp6);
+	homa_udp_destroy(&fresh);
+}
+TEST_F(homa_utils, homa_net_init__udp_init_fails)
+{
+	struct homa_net fresh;
+
+	mock_udp_create_errors = 1;
+	EXPECT_EQ(-EADDRINUSE, homa_net_init(&fresh, &self->homa,
+					     &mock_nets[1]));
+}
+
 TEST_F(homa_utils, homa_net_destroy__delete_sockets)
 {
 	struct homa_sock hsk1, hsk2, hsk3;
@@ -130,7 +151,22 @@ TEST_F(homa_utils, homa_net_destroy__delete_sockets)
 	EXPECT_EQ(1, hsk2.shutdown);
 	EXPECT_EQ(0, hsk3.shutdown);
 
+	mock_sock_release(&hsk1.sock);
+	mock_sock_release(&hsk2.sock);
 	unit_sock_destroy(&hsk3);
+}
+TEST_F(homa_utils, homa_net_destroy__release_udp_sockets)
+{
+	struct homa_net *hnet = mock_hnet(1, &self->homa);
+
+	/* Confirm only that homa_net_destroy delegates to the UDP
+	 * release path; homa_udp_destroy__basics in
+	 * unit_homa_udp_tunnel.c verifies the full release behavior.
+	 */
+	mock_log_udp = 1;
+	unit_log_clear();
+	homa_net_destroy(hnet);
+	EXPECT_SUBSTR("udp_tunnel_sock_release", unit_log_get());
 }
 TEST_F(homa_utils, homa_net_destroy__delete_peers)
 {
@@ -154,6 +190,7 @@ TEST_F(homa_utils, homa_net_destroy__delete_peers)
 
 	homa_net_destroy(hnet);
 	EXPECT_EQ(1, unit_count_routes(&self->homa));
+	mock_sock_release(&hsk2.sock);
 }
 
 #ifndef __STRIP__ /* See strip.py */
@@ -216,12 +253,27 @@ TEST_F(homa_utils, homa_prios_changed__basics)
 	EXPECT_EQ(1, self->homa.max_sched_prio);
 	EXPECT_EQ(1, self->homa.cutoff_version);
 }
+TEST_F(homa_utils, homa_prios_changed__nonpositive_priority_count)
+{
+	int values[] = {0, -1, INT_MIN};
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(values); i++) {
+		self->homa.num_priorities = values[i];
+		homa_prios_changed(&self->homa);
+		EXPECT_EQ(1, self->homa.num_priorities);
+		EXPECT_EQ(INT_MAX, self->homa.unsched_cutoffs[0]);
+		EXPECT_EQ(0, self->homa.unsched_cutoffs[1]);
+		EXPECT_EQ(0, self->homa.max_sched_prio);
+	}
+}
 TEST_F(homa_utils, homa_prios_changed__num_priorities_too_large)
 {
 	self->homa.num_priorities = 100;
 	homa_prios_changed(&self->homa);
 	EXPECT_EQ(8, self->homa.num_priorities);
 }
+
 TEST_F(homa_utils, homa_prios_changed__share_lowest_priority)
 {
 	set_cutoffs(&self->homa, 90, 80, 70, 60, 50, 40, 30, 0);
@@ -232,4 +284,79 @@ TEST_F(homa_utils, homa_prios_changed__share_lowest_priority)
 	EXPECT_EQ(0x7fffffff, self->homa.unsched_cutoffs[0]);
 	EXPECT_EQ(0, self->homa.max_sched_prio);
 }
+
+TEST_F(homa_utils, homa_prios_changed__cutoff_version_wraps)
+{
+	self->homa.cutoff_version = 0xfffe;
+	homa_prios_changed(&self->homa);
+	EXPECT_EQ(0xffff, self->homa.cutoff_version);
+
+	/* 0 is skipped: it means "no cutoffs received yet". */
+	homa_prios_changed(&self->homa);
+	EXPECT_EQ(1, self->homa.cutoff_version);
+}
 #endif /* See strip.py */
+
+TEST_F(homa_utils, next_int_from_string__basics)
+{
+	char buffer[100];
+	int value;
+	char *p;
+
+	strcpy(buffer, " 10 -4\t\n 6  ");
+	p = buffer;
+
+	EXPECT_EQ(0, -next_int_from_string(&p, &value));
+	EXPECT_EQ(10, value);
+	EXPECT_STREQ("-4\t\n 6  ", p);
+
+	EXPECT_EQ(0, -next_int_from_string(&p, &value));
+	EXPECT_EQ(-4, value);
+	EXPECT_STREQ("\n 6  ", p);
+
+	EXPECT_EQ(0, -next_int_from_string(&p, &value));
+	EXPECT_EQ(6, value);
+	EXPECT_STREQ(" ", p);
+
+	EXPECT_EQ(ENOMSG, -next_int_from_string(&p, &value));
+	EXPECT_EQ(NULL, p);
+}
+TEST_F(homa_utils, next_int_from_string__nothing_after_value)
+{
+	char buffer[100];
+	int value;
+	char *p;
+
+	strcpy(buffer, "100");
+	p = buffer;
+
+	EXPECT_EQ(0, -next_int_from_string(&p, &value));
+	EXPECT_EQ(100, value);
+	EXPECT_EQ(NULL, p);
+}
+TEST_F(homa_utils, next_int_from_string__errors)
+{
+	char buffer[100];
+	int value;
+	char *p;
+
+	strcpy(buffer, "gorp xyz");
+	p = buffer;
+	EXPECT_EQ(EINVAL, -next_int_from_string(&p, &value));
+	EXPECT_STREQ("xyz", p);
+
+	strcpy(buffer, "999999999999999999999  abc");
+	p = buffer;
+	EXPECT_EQ(ERANGE, -next_int_from_string(&p, &value));
+	EXPECT_STREQ(" abc", p);
+}
+TEST_F(homa_utils, next_int_from_string__null_pointer)
+{
+	int value;
+	char *p;
+
+	p = NULL;
+
+	EXPECT_EQ(ENOMSG, -next_int_from_string(&p, &value));
+	EXPECT_EQ(NULL, p);
+}

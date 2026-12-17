@@ -8,6 +8,7 @@
 #include "homa_impl.h"
 #include "homa_pool.h"
 #include "homa_tx_pool.h"
+#include "homa_udp_tunnel.h"
 #ifndef __STRIP__ /* See strip.py */
 #include "homa_qdisc.h"
 #endif /* See strip.py */
@@ -15,6 +16,8 @@
 #include "utils.h"
 
 #include <linux/rhashtable.h>
+
+#include <errno.h>
 
 /* It isn't safe to include some header files, such as stdlib, because
  * they conflict with kernel header files. The explicit declarations
@@ -45,11 +48,10 @@ int mock_dst_check_errors;
 int mock_ethtool_ksettings_errors;
 int mock_import_ubuf_errors;
 int mock_import_iovec_errors;
-int mock_ip6_xmit_errors;
-int mock_ip_queue_xmit_errors;
 int mock_kmalloc_errors;
 int mock_kthread_create_errors;
 int mock_prepare_to_wait_errors;
+int mock_register_pernet_errors;
 int mock_register_protosw_errors;
 int mock_register_qdisc_errors;
 int mock_register_sysctl_errors;
@@ -57,6 +59,7 @@ int mock_rht_init_errors;
 int mock_rht_insert_errors;
 int mock_route_errors;
 int mock_trylock_errors;
+int mock_udp_create_errors;
 int mock_vmalloc_errors;
 int mock_wait_intr_irq_errors;
 
@@ -68,18 +71,24 @@ int mock_prepare_to_wait_status = -ERESTARTSYS;
 /* The return value from calls to signal_pending(). */
 int mock_signal_pending;
 
-/* Used as current task during tests. Also returned by kthread_run. */
-struct task_struct mock_task;
-
-/* If a test sets this variable to nonzero, ip*xmit will log
- * outgoing packets using the long format rather than short.
+/* If a test sets this variable to nonzero, udp_tunnel_xmit_skb and
+ * udp_tunnel6_xmit_skb will log outgoing packets using the long format
+ * rather than short.
  */
 int mock_xmit_log_verbose;
 
-/* If a test sets this variable to nonzero, ip*xmit will log hijacking
- * information from outgoing packets.
+/* If a test sets this variable to nonzero, the mocks for UDP tunnel
+ * sockets and UDP transmission will log details of each call.
  */
-int mock_xmit_log_hijack;
+int mock_log_udp;
+
+/* Every UDP socket created during the current test. */
+#define MOCK_MAX_UDP_SOCKS 40
+static struct {
+	struct socket *socket;
+	bool open;
+} mock_udp_socks[MOCK_MAX_UDP_SOCKS];
+static int mock_num_udp_socks;
 
 /* If a test sets this variable to nonzero, calls to wake_up and
  * wake_up_all will be logged.
@@ -90,6 +99,13 @@ int mock_log_wakeups;
  * whenever it is invoked.
  */
 int mock_log_rcu_sched;
+
+/* If set by a test to nonzero, kmalloc will log whenever it is invoked.
+ * The value is the expected "units" of allocation, in bytes (e.g. the size
+ * of each object in an array); the log message will indicate how many
+ * units were requested.
+ */
+int mock_log_mallocs;
 
 /* True means copy_from_iter should not log anything; false means
  * it will log info about what it has copied.
@@ -120,7 +136,8 @@ bool mock_no_high_order_pages = false;
 static struct unit_hash *spinlocks_held;
 
 /* Keeps track of all the blocks of memory that have been allocated by
- * kmalloc but not yet freed by kfree. Reset for each test.
+ * kmalloc but not yet freed by kfree. The value is a string indicating
+ * whethher the block must be freed with kfree or kvfree. Reset for each test.
  */
 static struct unit_hash *kmallocs_in_use;
 
@@ -201,6 +218,11 @@ int mock_rpc_holds;
  */
 static int mock_local_bh_disables;
 
+/* The number of times local_lock_nested_bh() has been invoked, minus the
+ * number of times local_unlock_nested_bh has been invoked.
+ */
+static int mock_local_bh_locks;
+
 /* The number of times preempt_disable() has been invoked, minus the
  * number of times preempt_enable has been invoked.
  */
@@ -238,6 +260,11 @@ bool mock_ipv6 = true;
 /* The value to use for mock_ipv6 in each test unless overridden. */
 bool mock_ipv6_default;
 
+/* Total number of bytes passed to kernel_write in the most recent call
+ * in the current test.
+ */
+int mock_kernel_write_bytes;
+
 /* Information about priorities for outbound packets is appended to
  * this string.
  */
@@ -254,8 +281,11 @@ int mock_mtu;
 /* Used instead of MAX_SKB_FRAGS when running some unit tests. */
 int mock_max_skb_frags = 10;
 
-/* Each bit gives the NUMA node (0 or 1) for a particular core.*/
-int mock_numa_mask = 5;
+/* Indices are core numbers, value is NUMA node for that core. */
+int mock_numa_nodes[20];
+
+/* Defines range of NUMA ids. */
+int mock_num_numas = 5;
 
 /* Bits determine the result of successive calls to compound order, starting
  * at the lowest bit. 0 means return HOMA_SKB_PAGE_ORDER, 1 means return 0.
@@ -270,9 +300,17 @@ int mock_page_nid_mask;
 /* Used to collect printk output. */
 char mock_printk_output [5000];
 
+/* Current value of the "active memcg" set by set_active_memcg. */
+struct mem_cgroup *mock_active_memcg;
+
 /* Used as the return values from rhashtable_walk_next calls. */
 void **mock_rht_walk_results;
 int mock_rht_num_walk_results;
+
+/* Bit N indicates whether homa_softirq_pending should return true for
+ * core N.
+ */
+u64 mock_softirq_pending_mask;
 
 /* Used instead of HOMA_MIN_DEFAULT_PORT by homa_skb.c. */
 __u16 mock_min_default_port = 0x8000;
@@ -281,6 +319,11 @@ __u16 mock_min_default_port = 0x8000;
  * Its sk field points to the most recently created Homa socket. */
 static struct socket mock_socket;
 
+/* Linked into the wait queue of mock_socket by mock_sock_init, so that
+ * the queue appears to have a sleeper.
+ */
+static struct wait_queue_entry mock_sleeper;
+
 /* Each of the entries in mock_hnets below is associated with the
  * corresonding entry in mock_nets.
  */
@@ -288,6 +331,12 @@ static struct socket mock_socket;
 struct net mock_nets[MOCK_MAX_NETS];
 struct homa_net *mock_hnets[MOCK_MAX_NETS];
 struct net_device mock_devices[MOCK_MAX_NETS];
+
+/* Connects mock_task to mock_nets. */
+struct nsproxy mock_nsproxy = {.net_ns = &mock_nets[0]};
+
+/* Used as current task during tests. Also returned by kthread_run. */
+struct task_struct mock_task = {.nsproxy = &mock_nsproxy};
 
 /* Nonzero means don't generate a unit test failure when freeing peers
  * if the reference count isn't zero (log a message instead).
@@ -300,6 +349,11 @@ int mock_link_mbps = 10000;
 struct ethtool_ops mock_ethtool_ops =
 		{.get_link_ksettings = mock_get_link_ksettings};
 struct dst_ops mock_dst_ops = {
+	.family = AF_INET,
+	.mtu = mock_get_mtu,
+	.check = mock_dst_check};
+struct dst_ops mock_dst6_ops = {
+	.family = AF_INET6,
 	.mtu = mock_get_mtu,
 	.check = mock_dst_check};
 struct netdev_queue mock_net_queue = {.state = 0};
@@ -315,8 +369,10 @@ int mock_netif_schedule_calls;
  */
 bool mock_check_bpool_leaks = true;
 
-/* Keeps track of all of the sockets created during the current test.
- * Used to attribute calls to refcount_inc_not_zero to a socket (or not).
+/* Keeps track of all of the sockets created by mock_sock_init during the
+ * current test that have not yet been destructed. Used to attribute calls
+ * to refcount_inc_not_zero to a socket (or not), and to destruct sockets
+ * at the end of each test.
  */
 #define MOCK_MAX_SOCKS 100
 struct homa_sock *mock_socks[MOCK_MAX_SOCKS];
@@ -327,10 +383,13 @@ int mock_num_socks;
 enum skb_drop_reason mock_drop_reasons[MAX_DROP_REASONS];
 int mock_num_drop_reasons;
 
+/* Integer value that will be used for the value of the sysctl variable
+ * in calls to functions like proc_dointvec.
+ */
+int mock_sysctl_intval;
+
 const struct net_offload *inet_offloads[MAX_INET_PROTOS];
 const struct net_offload *inet6_offloads[MAX_INET_PROTOS];
-struct net_offload tcp_offload;
-struct net_offload tcp_v6_offload;
 
 static struct hrtimer_clock_base clock_base;
 struct task_struct *current_task = &mock_task;
@@ -360,6 +419,7 @@ struct static_call_key __SCK__WARN_trap;
 struct paravirt_patch_template pv_ops;
 struct workqueue_struct *system_wq;
 struct workqueue_struct *system_percpu_wq;
+struct workqueue_struct *system_bh_wq;
 struct static_key_true validate_usercopy_range;
 unsigned long __per_cpu_offset[NR_CPUS];
 struct tracepoint __tracepoint_sched_set_state_tp;
@@ -430,6 +490,7 @@ void call_rcu(struct rcu_head *head, void free_func(struct rcu_head *head))
 
 bool cancel_work_sync(struct work_struct *work)
 {
+	unit_log_printf("; ", "cancel_work_sync invoked");
 	return false;
 }
 
@@ -552,9 +613,9 @@ int __dev_queue_xmit(struct sk_buff *skb, struct net_device *sb_dev)
 {
 	struct homa_data_hdr *h;
 
-	h = (struct homa_data_hdr *)skb_transport_header(skb);
+	h = homa_header(skb);
 	unit_log_printf("; ", "__dev_queue_xmit invoked for id %llu, offset %d",
-			be64_to_cpu(h->common.sender_id), ntohl(h->seg.offset));
+			be64_to_cpu(h->common.sender_id), ntohl(h->offset));
 	kfree_skb(skb);
 	return 0;
 }
@@ -584,6 +645,12 @@ void dst_release(struct dst_entry *dst)
 void finish_wait(struct wait_queue_head *wq_head,
 		struct wait_queue_entry *wq_entry)
 {}
+
+__u32 __get_hash_from_flowi6(const struct flowi6 *fl6, struct flow_keys *keys)
+{
+	memset(keys, 0, sizeof(*keys));
+	return 0x12345;
+}
 
 void get_random_bytes(void *buf, size_t nbytes)
 {
@@ -688,27 +755,6 @@ int import_ubuf(int rw, void __user *buf, size_t len, struct iov_iter *i)
 	return 0;
 }
 
-int inet6_add_offload(const struct net_offload *prot, unsigned char protocol)
-{
-	return 0;
-}
-
-int inet6_add_protocol(const struct inet6_protocol *prot, unsigned char num)
-{
-	return 0;
-}
-
-int inet6_del_offload(const struct net_offload *prot, unsigned char protocol)
-{
-	return 0;
-}
-
-int inet6_del_protocol(const struct inet6_protocol *prot, unsigned char num)
-{
-	UNIT_LOG("; ", "inet6_del_protocol %u", num);
-	return 0;
-}
-
 int inet6_getname(struct socket *sock, struct sockaddr *uaddr, int peer)
 {
 	return 0;
@@ -734,27 +780,6 @@ int inet6_release(struct socket *sock)
 void inet6_unregister_protosw(struct inet_protosw *p)
 {
 	UNIT_LOG("; ", "inet6_unregister_protosw %u", p->protocol);
-}
-
-int inet_add_offload(const struct net_offload *prot, unsigned char protocol)
-{
-	return 0;
-}
-
-int inet_add_protocol(const struct net_protocol *prot, unsigned char num)
-{
-	return 0;
-}
-
-int inet_del_offload(const struct net_offload *prot, unsigned char protocol)
-{
-	return 0;
-}
-
-int inet_del_protocol(const struct net_protocol *prot, unsigned char num)
-{
-	UNIT_LOG("; ", "inet_del_protocol %u", num);
-	return 0;
 }
 
 int inet_dgram_connect(struct socket *sock, struct SOCKADDR *uaddr,
@@ -837,6 +862,11 @@ struct dst_entry *ip6_dst_check(struct dst_entry *dst, u32 cookie)
 	return dst;
 }
 
+int ip6_dst_hoplimit(struct dst_entry *dst)
+{
+	return 64;
+}
+
 struct dst_entry *ip6_dst_lookup_flow(struct net *net, const struct sock *sk,
 		struct flowi6 *fl6, const struct in6_addr *final_dst)
 {
@@ -850,7 +880,7 @@ struct dst_entry *ip6_dst_lookup_flow(struct net *net, const struct sock *sk,
 		return ERR_PTR(-ENOMEM);
 	}
 	rcuref_init(&route->dst.__rcuref, 1);
-	route->dst.ops = &mock_dst_ops;
+	route->dst.ops = &mock_dst6_ops;
 	route->dst.dev = &mock_devices[0];
 
 	/* This forces all calls to dst_check to invoke mock_dst_check,
@@ -867,83 +897,6 @@ struct dst_entry *ip6_dst_lookup_flow(struct net *net, const struct sock *sk,
 unsigned int ip6_mtu(const struct dst_entry *dst)
 {
 	return mock_mtu;
-}
-
-int ip6_xmit(const struct sock *sk, struct sk_buff *skb, struct flowi6 *fl6,
-	     u32 mark, struct ipv6_txoptions *opt, int tclass, u32 priority)
-{
-	char buffer[200];
-	const char *prefix = " ";
-
-	if (unit_hash_size(spinlocks_held)  > 0)
-		FAIL("ip6_xmit invoked with %d spinlocks held; this isn't safe because homa_qdisc_enqueue may acquire an RPC lock",
-		     unit_hash_size(spinlocks_held));
-
-	if (mock_check_error(&mock_ip6_xmit_errors)) {
-		kfree_skb(skb);
-		return -ENETDOWN;
-	}
-	if (mock_xmit_prios_offset == 0)
-		prefix = "";
-	mock_xmit_prios_offset += snprintf(
-			mock_xmit_prios + mock_xmit_prios_offset,
-			sizeof(mock_xmit_prios) - mock_xmit_prios_offset,
-			"%s%d", prefix, tclass >> 5);
-	if (mock_xmit_log_verbose)
-		homa_print_packet(skb, buffer, sizeof(buffer));
-	else
-		homa_print_packet_short(skb, buffer, sizeof(buffer));
-	unit_log_printf("; ", "xmit %s", buffer);
-#ifndef __STRIP__ /* See strip.py */
-	if (mock_xmit_log_hijack) {
-		struct homa_common_hdr *h;
-
-		h = (struct homa_common_hdr *)skb_transport_header(skb);
-		unit_log_printf("; ", "hijack checksum %d, flags 0x%x",
-			       h->checksum, h->flags);
-	}
-#endif /* See strip.py */
-	kfree_skb(skb);
-	return 0;
-}
-
-int ip_queue_xmit(struct sock *sk, struct sk_buff *skb, struct flowi *fl)
-{
-	const char *prefix = " ";
-	char buffer[200];
-
-	if (unit_hash_size(spinlocks_held)  > 0)
-		FAIL("ip_queue_xmit invoked with %d spinlocks held; this isn't safe because homa_qdisc_enqueue may acquire an RPC lock",
-		     unit_hash_size(spinlocks_held));
-	if (mock_check_error(&mock_ip_queue_xmit_errors)) {
-		/* Latest data (as of 1/2019) suggests that ip_queue_xmit
-		 * frees packets after errors.
-		 */
-		kfree_skb(skb);
-		return -ENETDOWN;
-	}
-	if (mock_xmit_prios_offset == 0)
-		prefix = "";
-	mock_xmit_prios_offset += snprintf(
-			mock_xmit_prios + mock_xmit_prios_offset,
-			sizeof(mock_xmit_prios) - mock_xmit_prios_offset,
-			"%s%d", prefix, ((struct inet_sock *) sk)->tos>>5);
-	if (mock_xmit_log_verbose)
-		homa_print_packet(skb, buffer, sizeof(buffer));
-	else
-		homa_print_packet_short(skb, buffer, sizeof(buffer));
-	unit_log_printf("; ", "xmit %s", buffer);
-#ifndef __STRIP__ /* See strip.py */
-	if (mock_xmit_log_hijack) {
-		struct homa_common_hdr *h;
-
-		h = (struct homa_common_hdr *)skb_transport_header(skb);
-		unit_log_printf("; ", "hijack checksum %d, flags 0x%x",
-			       h->checksum, h->flags);
-	}
-#endif /* See strip.py */
-	kfree_skb(skb);
-	return 0;
 }
 
 struct dst_entry *ipv4_dst_check(struct dst_entry *dst, u32 cookie)
@@ -1028,20 +981,13 @@ ssize_t kernel_read(struct file *file, void *buf, size_t count, loff_t *pos)
 ssize_t kernel_write(struct file *file, const void *buf, size_t count,
 		loff_t *pos)
 {
-	return 0;
+	mock_kernel_write_bytes += count;
+	return count;
 }
 
 void kfree(const void *block)
 {
-	if (block == NULL)
-		return;
-	UNIT_HOOK("kfree");
-	if (!kmallocs_in_use || unit_hash_get(kmallocs_in_use, block) == NULL) {
-		FAIL(" %s on unknown block %p", __func__, block);
-		return;
-	}
-	unit_hash_erase(kmallocs_in_use, block);
-	free((void *) block);
+	mock_free(block, "kfree");
 }
 
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 12, 0)
@@ -1086,7 +1032,7 @@ void kfree_skb_list_reason(struct sk_buff *segs, enum skb_drop_reason reason)
 
 void *__kmalloc_cache_noprof(struct kmem_cache *s, gfp_t gfpflags, size_t size)
 {
-	return mock_kmalloc(size, gfpflags);
+	return mock_malloc(size, gfpflags, "kfree");
 }
 
 void kvfree_call_rcu(struct rcu_head *head, void *block)
@@ -1094,14 +1040,10 @@ void kvfree_call_rcu(struct rcu_head *head, void *block)
 	if (block == NULL)
 		return;
 	UNIT_HOOK("kfree");
-	if (!kmallocs_in_use || unit_hash_get(kmallocs_in_use, block) == NULL) {
-		FAIL(" %s on unknown block %p", __func__, block);
-		return;
-	}
-	unit_hash_erase(kmallocs_in_use, block);
 	if (num_rcu_frees >= MAX_RCU_FREES) {
 		FAIL(" num_rcu_frees exceeded MAX_RCU_FREES (%d)",
 		     MAX_RCU_FREES);
+		mock_free(block, "kvfree");
 	} else {
 		rcu_frees[num_rcu_frees] = block;
 		num_rcu_frees++;
@@ -1115,38 +1057,26 @@ void __might_sleep(const char *file, int line)
 }
 #endif
 
-void *mock_kmalloc(size_t size, gfp_t flags)
-{
-	void *block;
-
-	UNIT_HOOK("kmalloc");
-	if (mock_check_error(&mock_kmalloc_errors))
-		return NULL;
-	if (unit_hash_size(spinlocks_held)  > 0 &&
-	    !(flags & GFP_ATOMIC))
-		FAIL(" incorrect flags 0x%x passed to mock_kmalloc; expected GFP_ATOMIC (0x%x)",
-		     flags, GFP_ATOMIC);
-	block = malloc(size);
-	if (!block) {
-		FAIL(" malloc failed");
-		return NULL;
-	}
-	if (flags & __GFP_ZERO)
-		memset(block, 0, size);
-	if (!kmallocs_in_use)
-		kmallocs_in_use = unit_hash_new();
-	unit_hash_set(kmallocs_in_use, block, "used");
-	return block;
-}
-
 void *__kmalloc_noprof(size_t size, gfp_t flags)
 {
-	return mock_kmalloc(size, flags);
+	return mock_malloc(size, flags, "kfree");
+}
+
+int kstrtoint(const char *s, unsigned int base, int *res)
+{
+	long int strtol(const char *nptr, char **endptr, int base);
+	char *end;
+
+	errno = 0;
+	*res = strtol(s, &end, base);
+	if (end == s)
+		return -EINVAL;
+	return -errno;
 }
 
 void kvfree(const void *addr)
 {
-	kfree(addr);
+	mock_free(addr, "kvfree");
 }
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
@@ -1156,7 +1086,7 @@ void *__kvmalloc_node_noprof(DECL_BUCKET_PARAMS(size, b), unsigned long align,
 void *__kvmalloc_node_noprof(DECL_BUCKET_PARAMS(size, b), gfp_t flags, int node)
 #endif
 {
-	return mock_kmalloc(size, flags);
+	return mock_malloc(size, flags, "kvfree");
 }
 
 struct task_struct *kthread_create_on_node(int (*threadfn)(void *data),
@@ -1273,10 +1203,10 @@ void netif_schedule_queue(struct netdev_queue *txq)
 
 int netif_receive_skb(struct sk_buff *skb)
 {
-	struct homa_data_hdr *h = (struct homa_data_hdr *)
-			skb_transport_header(skb);
+	struct homa_data_hdr *h = homa_header(skb);
+
 	unit_log_printf("; ", "netif_receive_skb, id %llu, offset %d",
-			be64_to_cpu(h->common.sender_id), ntohl(h->seg.offset));
+			be64_to_cpu(h->common.sender_id), ntohl(h->offset));
 	return 0;
 }
 
@@ -1363,6 +1293,10 @@ int proc_dointvec(const struct ctl_table *table, int write,
 		     void __user *buffer, size_t *lenp, loff_t *ppos)
 #endif
 {
+	if (table->maxlen == sizeof(int))
+		*((int *)table->data) = mock_sysctl_intval;
+	else
+		*((int64_t *)table->data) = mock_sysctl_intval;
 	return 0;
 }
 
@@ -1377,6 +1311,11 @@ void proc_remove(struct proc_dir_entry *de)
 	}
 	unit_hash_erase(proc_files_in_use, de);
 	free(de);
+
+}
+
+void proc_set_user(struct proc_dir_entry *de, kuid_t uid, kgid_t gid)
+{
 
 }
 
@@ -1398,6 +1337,8 @@ void *__pskb_pull_tail(struct sk_buff *skb, int delta)
 bool queue_work_on(int cpu, struct workqueue_struct *wq,
 		   struct work_struct *work)
 {
+	if (wq == system_bh_wq)
+		unit_log_printf("; ", "work queued for system_bh_wq");
 	return true;
 }
 
@@ -1526,6 +1467,8 @@ void refcount_warn_saturate(refcount_t *r, enum refcount_saturation_type t) {}
 
 int register_pernet_subsys(struct pernet_operations *)
 {
+	if (mock_check_error(&mock_register_pernet_errors))
+		return -EINVAL;
 	return 0;
 }
 
@@ -1580,6 +1523,19 @@ signed long schedule_timeout(signed long timeout)
 	return timeout - 1;
 }
 
+int scnprintf(char *buf, size_t size, const char *fmt, ...)
+{
+	va_list args;
+	int i;
+
+	va_start(args, fmt);
+	i = vsnprintf(buf, size, fmt, args);
+	va_end(args);
+	if (i < (int)size)
+		return i;
+	return size ? size - 1 : 0;
+}
+
 int __SCT__cond_resched(void)
 {
 	return 0;
@@ -1600,6 +1556,19 @@ void __SCT__WARN_trap(struct bug_entry *bug, ...)
 void security_sk_classify_flow(const struct sock *sk,
 		struct flowi_common *flic)
 {}
+
+void setup_udp_tunnel_sock(struct net *net, struct socket *socket,
+			   struct udp_tunnel_sock_cfg *cfg)
+{
+	struct udp_sock *udp = udp_sk(socket->sk);
+
+	rcu_assign_sk_user_data(socket->sk, cfg->sk_user_data);
+	udp->encap_type = cfg->encap_type;
+	udp->encap_rcv = cfg->encap_rcv;
+	udp->encap_err_rcv = cfg->encap_err_rcv;
+	udp->gro_receive = cfg->gro_receive;
+	udp->gro_complete = cfg->gro_complete;
+}
 
 void __show_free_areas(unsigned int filter, nodemask_t *nodemask,
 		int max_zone_idx)
@@ -1638,13 +1607,16 @@ int skb_copy_bits(const struct sk_buff *skb, int offset, void *dest, int length)
 	char *dst = dest;
 	skb_frag_t *frag;
 
+	if (offset > (int)skb->len - length)
+		return -EFAULT;
+
 	/* Copy bytes from the linear part of the skb, if any. */
-	head_len = skb_tail_pointer(skb) - skb_transport_header(skb);
+	head_len = skb_headlen(skb);
 	if (offset < head_len) {
 		chunk_size = length;
 		if (chunk_size > (head_len - offset))
 			chunk_size = head_len - offset;
-		memcpy(dst, skb_transport_header(skb) + offset, chunk_size);
+		memcpy(dst, skb->data + offset, chunk_size);
 		offset += chunk_size;
 		length -= chunk_size;
 		dst += chunk_size;
@@ -1745,30 +1717,6 @@ void skb_queue_purge_reason(struct sk_buff_head *list,
 		kfree_skb(__skb_dequeue(list));
 }
 
-struct sk_buff *skb_segment(struct sk_buff *head_skb,
-		netdev_features_t features)
-{
-	struct sk_buff *skb1, *skb2;
-	struct homa_data_hdr h;
-	int offset, length;
-
-	/* Split the existing packet into two packets. */
-	memcpy(&h, skb_transport_header(head_skb), sizeof(h));
-	offset = ntohl(h.seg.offset);
-	length = homa_data_len(head_skb);
-	skb1 = mock_skb_alloc(&ipv6_hdr(head_skb)->saddr,
-			      &ipv6_hdr(head_skb)->daddr, &h.common, length/2,
-			      offset);
-	offset += length/2;
-	h.seg.offset = htonl(offset);
-	skb2 = mock_skb_alloc(&ipv6_hdr(head_skb)->saddr,
-			      &ipv6_hdr(head_skb)->daddr, &h.common, length/2,
-			      offset);
-	skb2->next = NULL;
-	skb1->next = skb2;
-	return skb1;
-}
-
 int sock_common_getsockopt(struct socket *sock, int level, int optname,
 		char __user *optval, int __user *optlen)
 {
@@ -1784,38 +1732,55 @@ int sock_common_setsockopt(struct socket *sock, int level, int optname,
 int sock_no_accept(struct socket *sock, struct socket *newsock,
 		struct proto_accept_arg *arg)
 {
-	return 0;
+	return -EOPNOTSUPP;
+}
+
+int sock_no_connect(struct socket *sock, struct SOCKADDR *saddr, int len,
+		    int flags)
+{
+	return -EOPNOTSUPP;
 }
 
 int sock_no_listen(struct socket *sock, int backlog)
 {
-	return 0;
+	return -EOPNOTSUPP;
 }
 
 int sock_no_mmap(struct file *file, struct socket *sock,
 		struct vm_area_struct *vma)
 {
-	return 0;
+	return -EOPNOTSUPP;
 }
 
 int sock_no_shutdown(struct socket *sock, int how)
 {
-	return 0;
+	return -EOPNOTSUPP;
 }
 
 ssize_t sock_no_sendpage(struct socket *sock, struct page *page, int offset,
 		size_t size, int flags)
 {
-	return 0;
+	return -EOPNOTSUPP;
 }
 
 int sock_no_socketpair(struct socket *sock1, struct socket *sock2)
 {
+	return -EOPNOTSUPP;
+}
+
+int sock_wake_async(struct socket_wq *wq, int how, int band)
+{
+	unit_log_printf("; ", "sock_wake_async how %d band %d", how, band);
 	return 0;
 }
 
 void synchronize_rcu(void)
 {}
+
+void synchronize_net(void)
+{
+	UNIT_HOOK("synchronize_net");
+}
 
 void __tasklet_hi_schedule(struct tasklet_struct *t)
 {}
@@ -1829,6 +1794,90 @@ void tasklet_kill(struct tasklet_struct *t)
 
 void __trace_set_current_state(int state_value)
 {}
+
+int udp_sock_create4(struct net *net, struct udp_port_cfg *cfg,
+		      struct socket **socket)
+{
+	return mock_udp_create(net, cfg, socket);
+}
+
+int udp_sock_create6(struct net *net, struct udp_port_cfg *cfg,
+		      struct socket **socket)
+{
+	return mock_udp_create(net, cfg, socket);
+}
+
+void udp_tunnel6_xmit_skb(struct dst_entry *dst, struct sock *sk,
+			   struct sk_buff *skb, struct net_device *dev,
+			   const struct in6_addr *src, const struct in6_addr *dest,
+			   u8 tos, u8 ttl, __be32 label, __be16 sport,
+			   __be16 dport, bool nocheck, u16 flags)
+{
+	struct ipv6hdr *ip;
+
+	mock_udp_log_xmit(skb, tos);
+	mock_udp_push(skb, "udp_tunnel6_xmit_skb", tos, label, sport, dport,
+		      nocheck);
+	ip = (struct ipv6hdr *)skb_push(skb, sizeof(*ip));
+	skb_reset_network_header(skb);
+	memset(ip, 0, sizeof(*ip));
+	ip->version = 6;
+	ip->nexthdr = IPPROTO_UDP;
+	ip->saddr = *src;
+	ip->daddr = *dest;
+	ip->hop_limit = ttl;
+	skb_dst_set(skb, dst);
+	kfree_skb(skb);
+}
+
+/* The memory for the socket is not freed until mock_teardown, so that a
+ * second release of the same socket is detected.
+ */
+void udp_tunnel_sock_release(struct socket *socket)
+{
+	int i;
+
+	for (i = 0; i < mock_num_udp_socks; i++) {
+		if (mock_udp_socks[i].socket == socket)
+			break;
+	}
+	if (i >= mock_num_udp_socks || !mock_udp_socks[i].open) {
+		FAIL(" releasing a UDP socket that isn't open");
+		return;
+	}
+	mock_udp_socks[i].open = false;
+	rcu_assign_sk_user_data(socket->sk, NULL);
+	synchronize_rcu();
+	if (mock_log_udp)
+		unit_log_printf("; ", "udp_tunnel_sock_release %s",
+				socket->sk->sk_family == AF_INET6 ? "ipv6" :
+				"ipv4");
+}
+
+void udp_tunnel_xmit_skb(struct rtable *rt, struct sock *sk,
+			  struct sk_buff *skb, __be32 src, __be32 dst,
+			  u8 tos, u8 ttl, __be16 df, __be16 sport,
+			  __be16 dport, bool xnet, bool nocheck, u16 flags)
+{
+	struct iphdr *ip;
+
+	mock_udp_log_xmit(skb, tos);
+	mock_udp_push(skb, "udp_tunnel_xmit_skb", tos, 0, sport, dport,
+		      nocheck);
+	ip = (struct iphdr *)skb_push(skb, sizeof(*ip));
+	skb_reset_network_header(skb);
+	memset(ip, 0, sizeof(*ip));
+	ip->version = 4;
+	ip->ihl = 5;
+	ip->protocol = IPPROTO_UDP;
+	ip->saddr = src;
+	ip->daddr = dst;
+	ip->tos = tos;
+	ip->ttl = ttl;
+	ip->frag_off = df;
+	skb_dst_set(skb, &rt->dst);
+	kfree_skb(skb);
+}
 
 void unregister_net_sysctl_table(struct ctl_table_header *header)
 {
@@ -1861,7 +1910,8 @@ int vfs_fsync(struct file *file, int datasync)
 	return 0;
 }
 
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 0, 0)
+#if LINUX_VERSION_CODE < KERNEL_VERSION(7, 0, 0)
+#else
 struct vlan_type_depth __vlan_get_protocol_offset(const struct sk_buff *skb,
 						  __be16 type,
 						  int mac_offset)
@@ -1870,6 +1920,16 @@ struct vlan_type_depth __vlan_get_protocol_offset(const struct sk_buff *skb,
 	return result;
 }
 #endif
+
+int vscnprintf(char *buf, size_t size, const char *fmt, va_list args)
+{
+	int i;
+
+	i = vsnprintf(buf, size, fmt, args);
+	if (i < (int)size)
+		return i;
+	return size ? size - 1 : 0;
+}
 
 void wait_for_completion(struct completion *x) {}
 
@@ -2016,9 +2076,7 @@ void mock_cpu_relax(void)
  */
 int mock_cpu_to_node(int core)
 {
-	if (mock_numa_mask & (1<<core))
-		return 1;
-	return 0;
+	return mock_numa_nodes[core];
 }
 
 /**
@@ -2070,6 +2128,36 @@ struct dst_entry *mock_dst_check(struct dst_entry *dst, __u32 cookie)
 	if (mock_check_error(&mock_dst_check_errors))
 		return NULL;
 	return dst;
+}
+
+/**
+ * mock_free() - Called instead of kfree and kvfree when Homa is compiled for
+ * unit testing.
+ * @block:       Pointer to the memory block to free.
+ * @free_type:   Indicates how the block was freed (e.g.,"kfree" or "kvfree").
+ *               Must match the free_type passed to mock_malloc when the
+ *               block was allocated.
+ */
+void mock_free(const void *block, const char *free_type)
+{
+	const char *alloc_type;
+
+	if (block == NULL)
+		return;
+	UNIT_HOOK("kfree");
+	if (!kmallocs_in_use || unit_hash_get(kmallocs_in_use, block) == NULL) {
+		FAIL(" %s on unknown block %p", __func__, block);
+		return;
+	}
+	alloc_type = unit_hash_get(kmallocs_in_use, block);
+	if (strcmp(alloc_type, free_type) != 0)
+		/* It's OK to use kvfree on something allocated with kmalloc. */
+		if (strcmp(alloc_type, "kfree") != 0 ||
+		    strcmp(free_type, "kvfree") != 0)
+			FAIL(" %s used to free block but should have been %s",
+			     free_type, alloc_type);
+	unit_hash_erase(kmallocs_in_use, block);
+	free((void *) block);
 }
 
 /**
@@ -2153,11 +2241,20 @@ struct homa_net *mock_hnet(int index, struct homa *homa)
 	if (!hnet) {
 		hnet = malloc(sizeof(*hnet));
 		mock_hnets[index] = hnet;
-		homa_net_init(hnet, homa);
+		if (homa_net_init(hnet, homa, &mock_nets[index]))
+			FAIL("couldn't initialize mock namespace");
 		if (index == 0)
 			mock_dev(0, homa);
 	}
 	return hnet;
+}
+
+/**
+ * mock_ip4_dst_hoplimit() - Replacement for ip4_dst_hoplimit function.
+ */
+int mock_ip4_dst_hoplimit(const struct dst_entry *dst)
+{
+	return 64;
 }
 
 void mock_local_bh_disable(void)
@@ -2170,6 +2267,58 @@ void mock_local_bh_enable(void)
 	if (mock_local_bh_disables == 0)
 		FAIL(" lcoal_bh_enable invoked without local_bh_disable");
 	mock_local_bh_disables--;
+}
+
+void mock_local_lock_nested_bh(void)
+{
+	if (mock_local_bh_disables == 0)
+		FAIL(" local_lock_nested_bh invoked without local_bh_disable");
+	mock_local_bh_locks++;
+}
+
+void mock_local_unlock_nested_bh(void)
+{
+	if (mock_local_bh_locks == 0)
+		FAIL(" local_unlock_nested_bh invoked without local_lock_nested_bh");
+	mock_local_bh_locks--;
+}
+
+/**
+ * mock_malloc() - Called instead of kmalloc and kvmalloc when Homa is
+ * compiled for unit testing.
+ * @size:       Number of bytes to allocate.
+ * @flags:      GFP flags for the allocation.
+ * @free_type:  String indicating how the memory will be freed (e.g.,"kfree"
+ *              or "kvfree"). Used to detect bugs such as kfree-ing a block
+ *              that was allocated with kvmalloc.
+ */
+void *mock_malloc(size_t size, gfp_t flags, const char *free_type)
+{
+	void *block;
+
+	UNIT_HOOK("kmalloc");
+	if (mock_log_mallocs)
+		UNIT_LOG("; ", "kmalloc %lu units",
+			 (size + mock_log_mallocs - 1) / mock_log_mallocs);
+	if (mock_check_error(&mock_kmalloc_errors))
+		return NULL;
+	if (unit_hash_size(spinlocks_held)  > 0 &&
+	    !(flags & GFP_ATOMIC))
+		FAIL(" incorrect flags 0x%x passed to mock_malloc; expected GFP_ATOMIC (0x%x)",
+		     flags, GFP_ATOMIC);
+	block = malloc(size);
+	if (!block) {
+		FAIL(" malloc failed");
+		return NULL;
+	}
+	if (flags & __GFP_ZERO)
+		memset(block, 0, size);
+	if ((flags & __GFP_ACCOUNT) && mock_active_memcg)
+		unit_log_printf("; ", "kmalloc charged to memcg");
+	if (!kmallocs_in_use)
+		kmallocs_in_use = unit_hash_new();
+	unit_hash_set(kmallocs_in_use, block, free_type);
+	return block;
 }
 
 /**
@@ -2219,7 +2368,7 @@ int mock_page_to_nid(struct page *page)
 	int result;
 
 	if (mock_page_nid_mask & 1)
-		result = 1;
+		result = 2;
 	else
 		result = 0;
 	mock_page_nid_mask >>= 1;
@@ -2283,7 +2432,7 @@ struct sk_buff *mock_raw_skb(struct in6_addr *saddr, struct in6_addr *daddr,
 	struct sk_buff *skb;
 
 	/* Don't let the IP header start at the beginning of the packet
-	 * buffer: that will confuse is_homa_pkt.
+	 * buffer: that will confuse homa_is_ip_and_homa.
 	 */
 #define IP_HDR_OFFSET 4
 
@@ -2303,7 +2452,7 @@ struct sk_buff *mock_raw_skb(struct in6_addr *saddr, struct in6_addr *daddr,
 	skb->end = skb->tail + data_size;
 
 	/* Don't want IP header starting at the beginning of the packet
-	 * buffer (will confuse is_homa_pkt).
+	 * buffer (will confuse homa_is_ip_and_homa).
 	 */
 	skb_reserve(skb, IP_HDR_OFFSET + ip_size);
 	skb_reset_transport_header(skb);
@@ -2350,7 +2499,7 @@ void mock_rcu_free(void)
 
 	while (num_rcu_frees > 0) {
 		num_rcu_frees--;
-		free(rcu_frees[num_rcu_frees]);
+		mock_free(rcu_frees[num_rcu_frees], "kvfree");
 	}
 }
 
@@ -2500,7 +2649,10 @@ void mock_rpc_put(struct homa_rpc *rpc)
 
 struct mem_cgroup *mock_set_active_memcg(struct mem_cgroup *memcg)
 {
-	return NULL;
+	struct mem_cgroup *old = mock_active_memcg;
+
+	mock_active_memcg = memcg;
+	return old;
 }
 
 /**
@@ -2546,14 +2698,16 @@ void mock_set_core(int num)
 void mock_set_ipv6(struct homa_sock *hsk)
 {
 	mock_ipv6 = true;
-	mock_mtu -= hsk->ip_header_length - sizeof(struct ipv6hdr);
-	hsk->ip_header_length = sizeof(struct ipv6hdr);
+	if (hsk->sock.sk_family == AF_INET)
+		mock_mtu += sizeof(struct ipv6hdr) - sizeof(struct iphdr);
 	hsk->sock.sk_family = AF_INET6;
 }
 
 /**
  * mock_skb_alloc() - Allocate and return a Homa packet buffer. The buffer is
- * initialized as if it just arrived from the network.
+ * initialized as if it just arrived from the network and is being passed
+ * to Homa by the UDP stack: skb->data and the transport header refer to
+ * the UDP header, which is followed by the Homa header.
  * @saddr:        IPv6 address to use as the sender of the packet, in
  *                network byte order.
  * @daddr:        IPv6 address to use as the destination for the packet, in
@@ -2574,13 +2728,13 @@ struct sk_buff *mock_skb_alloc(struct in6_addr *saddr, struct in6_addr *daddr,
 			       struct homa_common_hdr *h, int extra_bytes,
 			       int first_value)
 {
-	struct homa_skb_info *info;
 	struct sk_buff *skb;
+	struct udphdr *udp;
 	unsigned char *p;
 	int header_size;
 
 	/* Don't let the IP header start at the beginning of the packet
-	 * buffer: that will confuse is_homa_pkt.
+	 * buffer: that will confuse homa_is_ip_and_homa.
 	 */
 #define IP_HDR_OFFSET 4
 
@@ -2617,11 +2771,6 @@ struct sk_buff *mock_skb_alloc(struct in6_addr *saddr, struct in6_addr *daddr,
 		case ACK:
 			header_size = sizeof(struct homa_ack_hdr);
 			break;
-#ifndef __STRIP__ /* See strip.py */
-		case START_MSG:
-			header_size = sizeof(struct homa_start_msg_hdr);
-			break;
-#endif /* See strip.py */
 		default:
 			header_size = sizeof(struct homa_common_hdr);
 			break;
@@ -2629,10 +2778,13 @@ struct sk_buff *mock_skb_alloc(struct in6_addr *saddr, struct in6_addr *daddr,
 	} else {
 		header_size = 0;
 	}
-	skb = mock_raw_skb(saddr, daddr, IPPROTO_HOMA,
-			   header_size + extra_bytes +
-			   sizeof(struct homa_skb_info));
-	p = skb_transport_header(skb);
+	skb = mock_raw_skb(saddr, daddr, IPPROTO_UDP,
+			   sizeof(*udp) + header_size + extra_bytes);
+	udp = skb_put(skb, sizeof(*udp));
+	udp->source = htons(HOMA_UDP_PORT);
+	udp->dest = htons(HOMA_UDP_PORT);
+	udp->len = htons(sizeof(*udp) + header_size + extra_bytes);
+	udp->check = htons(0xabcd);
 	if (header_size != 0) {
 		p = skb_put(skb, header_size);
 		memcpy(p, h, header_size);
@@ -2641,13 +2793,14 @@ struct sk_buff *mock_skb_alloc(struct in6_addr *saddr, struct in6_addr *daddr,
 		p = skb_put(skb, extra_bytes);
 		unit_fill_data(p, extra_bytes, first_value);
 	}
-	if (h && h->type == DATA) {
-		info = homa_get_skb_info(skb);
-		info->data_bytes = extra_bytes;
-		info->dont_defer = 0;
-	}
 	qdisc_skb_cb(skb)->pkt_len = extra_bytes + 100;
 	return skb;
+}
+
+/* Standin for homa_softirq_pending. */
+bool mock_softirq_pending(int core)
+{
+	return (mock_softirq_pending_mask >> core) & 1;
 }
 
 /**
@@ -2688,18 +2841,50 @@ int mock_skb_count(void)
 	return unit_hash_size(skbs_in_use);
 }
 
+/**
+ * mock_sk_destruct() - Used in place of inet_sock_destruct as the initial
+ * value of sk->sk_destruct for sockets created by mock_sock_init. Removes
+ * the socket from mock_socks.
+ * @sk:    Socket being destructed.
+ */
+void mock_sk_destruct(struct sock *sk)
+{
+	int i;
+
+	for (i = 0; i < mock_num_socks; i++) {
+		if (&mock_socks[i]->sock == sk) {
+			mock_num_socks--;
+			mock_socks[i] = mock_socks[mock_num_socks];
+			return;
+		}
+	}
+}
+
 void mock_sock_hold(struct sock *sk)
 {
 	atomic_inc(&sk->sk_refcnt.refs);
 	mock_sock_holds++;
 }
 
+/**
+ * mock_sock_release() - Releases the reference to a socket that was
+ * created by mock_sock_init (as sk_common_release does when a socket is
+ * closed); destructs the socket if there are no other references.
+ * @sk:    Socket to release.
+ */
+void mock_sock_release(struct sock *sk)
+{
+	if (atomic_dec_and_test(&sk->sk_refcnt.refs))
+		sk->sk_destruct(sk);
+}
+
 void mock_sock_put(struct sock *sk)
 {
-	atomic_dec(&sk->sk_refcnt.refs);
 	if (mock_sock_holds == 0)
 		FAIL(" sock_put invoked when there were no active sock_holds");
 	mock_sock_holds--;
+	if (atomic_dec_and_test(&sk->sk_refcnt.refs))
+		sk->sk_destruct(sk);
 }
 
 /**
@@ -2717,6 +2902,17 @@ int mock_sock_init(struct homa_sock *hsk, struct homa_net *hnet, int port)
 	struct sock *sk = &hsk->sock;
 	int saved_port;
 	int err = 0;
+	int i;
+
+	/* If @hsk is being reused, the previous socket in it must be
+	 * destructed (otherwise its resources will leak).
+	 */
+	for (i = 0; i < mock_num_socks; i++) {
+		if (mock_socks[i] == hsk) {
+			sk->sk_destruct(sk);
+			break;
+		}
+	}
 
 	if (mock_num_socks < MOCK_MAX_SOCKS) {
 		mock_socks[mock_num_socks] = hsk;
@@ -2729,6 +2925,8 @@ int mock_sock_init(struct homa_sock *hsk, struct homa_net *hnet, int port)
 	memset(hsk, 0, sizeof(*hsk));
 	atomic_set(&sk->sk_refcnt.refs, 1);
 	sk->sk_data_ready = mock_data_ready;
+	sk->sk_state_change = mock_state_change;
+	sk->sk_destruct = mock_sk_destruct;
 	sk->sk_family = mock_ipv6 ? AF_INET6 : AF_INET;
 	sk->sk_socket = &mock_socket;
 	memset(&mock_socket, 0, sizeof(mock_socket));
@@ -2736,6 +2934,8 @@ int mock_sock_init(struct homa_sock *hsk, struct homa_net *hnet, int port)
 	sk->sk_net.net = mock_net_for_hnet(hnet);
 	refcount_set(&sk->sk_wmem_alloc, 1);
 	init_waitqueue_head(&mock_socket.wq.wait);
+	INIT_LIST_HEAD(&mock_socket.wq.wait.head);
+	list_add(&mock_sleeper.entry, &mock_socket.wq.wait.head);
 	rcu_assign_pointer(sk->sk_wq, &mock_socket.wq);
 	sk->sk_sndtimeo = MAX_SCHEDULE_TIMEOUT;
 	sk->sk_protocol = IPPROTO_HOMA;
@@ -2752,8 +2952,8 @@ int mock_sock_init(struct homa_sock *hsk, struct homa_net *hnet, int port)
 	hsk->inet.pinet6 = &hsk_pinfo;
 	hsk->inet.inet_saddr = ipv6_to_ipv4(unit_get_in_addr("2.4.6.8"));
 	hsk->inet.pinet6->saddr = unit_get_in_addr("6::7:8:9");
-	mock_mtu = UNIT_TEST_DATA_PER_PACKET + hsk->ip_header_length
-		+ sizeof(struct homa_data_hdr);
+	mock_mtu = UNIT_TEST_DATA_PER_PACKET + sizeof(struct iphdr)
+		+ sizeof(struct udphdr) + sizeof(struct homa_data_hdr);
 	mock_devices[0].gso_max_size = mock_mtu;
 	err = homa_pool_set_region(hsk->buffer_pool, (void *) 0x1000000,
 				   100*HOMA_BPAGE_SIZE);
@@ -2772,6 +2972,16 @@ void mock_spin_unlock(spinlock_t *lock)
 }
 
 /**
+ * mock_state_change() - Invoked through sk->sk_state_change; logs a message
+ * to indicate that it was invoked.
+ * @sk:    Associated socket; not used here.
+ */
+void mock_state_change(struct sock *sk)
+{
+	unit_log_printf("; ", "sk->sk_state_change invoked");
+}
+
+/**
  * mock_teardown() - Invoked at the end of each unit test to check for
  * consistency issues with all of the information managed by this file.
  * This function also cleans up the mocking information, so it is ready
@@ -2781,6 +2991,19 @@ void mock_teardown(void)
 {
 	int count, i;
 
+	/* Destruct any sockets that haven't already been destructed (e.g.
+	 * because the test didn't release their last reference). Must be
+	 * done before checking for leaks below.
+	 */
+	while (mock_num_socks > 0) {
+		struct homa_sock *hsk = mock_socks[mock_num_socks - 1];
+
+		count = mock_num_socks;
+		hsk->sock.sk_destruct(&hsk->sock);
+		if (mock_num_socks == count)
+			FAIL(" sk_destruct didn't remove socket from mock_socks");
+		mock_num_socks = count - 1;
+	}
 	mock_rcu_free();
 
 	cpu_number = 1;
@@ -2805,11 +3028,11 @@ void mock_teardown(void)
 	mock_dst_check_errors = 0;
 	mock_import_ubuf_errors = 0;
 	mock_import_iovec_errors = 0;
-	mock_ip6_xmit_errors = 0;
-	mock_ip_queue_xmit_errors = 0;
+	mock_kernel_write_bytes = 0;
 	mock_kmalloc_errors = 0;
 	mock_kthread_create_errors = 0;
 	mock_prepare_to_wait_errors = 0;
+	mock_register_pernet_errors = 0;
 	mock_register_protosw_errors = 0;
 	mock_register_qdisc_errors = 0;
 	mock_register_sysctl_errors = 0;
@@ -2824,23 +3047,34 @@ void mock_teardown(void)
 	mock_xmit_prios_offset = 0;
 	mock_xmit_prios[0] = 0;
 	mock_log_rcu_sched = 0;
+	mock_log_mallocs = 0;
+	if (mock_active_memcg) {
+		FAIL(" active memcg still set at end of test");
+		mock_active_memcg = NULL;
+	}
+	mock_log_udp = 0;
 	mock_route_errors = 0;
 	mock_trylock_errors = 0;
+	mock_udp_create_errors = 0;
 	mock_vmalloc_errors = 0;
+	memset(&mock_nsproxy, 0, sizeof(mock_nsproxy));
+	mock_nsproxy.net_ns = &mock_nets[0];
 	memset(&mock_task, 0, sizeof(mock_task));
+	mock_task.nsproxy = &mock_nsproxy;
 	mock_prepare_to_wait_status = -ERESTARTSYS;
 	mock_signal_pending = 0;
 	mock_xmit_log_verbose = 0;
-	mock_xmit_log_hijack = 0;
 	mock_log_wakeups = 0;
 	mock_mtu = 0;
 	mock_max_skb_frags = 10;
-	mock_numa_mask = 5;
+	memset(mock_numa_nodes, 0, sizeof(mock_numa_nodes));
+	mock_num_numas = 5;
 	mock_compound_order_mask = 0;
 	mock_page_nid_mask = 0;
 	mock_printk_output[0] = 0;
 	mock_rht_walk_results = NULL;
 	mock_rht_num_walk_results = 0;
+	mock_softirq_pending_mask = 0;
 	mock_min_default_port = 0x8000;
 	homa_net_id = 0;
 	for (i = 0; i < MOCK_MAX_NETS; i++) {
@@ -2857,15 +3091,29 @@ void mock_teardown(void)
 	mock_netif_schedule_calls = 0;
 	mock_check_bpool_leaks = true;
 	mock_num_socks = 0;
+	for (i = 0; i < mock_num_udp_socks; i++) {
+		free(mock_udp_socks[i].socket->sk);
+		free(mock_udp_socks[i].socket);
+	}
+	mock_num_udp_socks = 0;
 	mock_num_drop_reasons = 0;
 	for (i = 0; i < MAX_DROP_REASONS; i++)
 		mock_drop_reasons[i] = -1;
+	mock_sysctl_intval = 0;
+	for (i = 0; i < MAX_INET_PROTOS; i++) {
+		if (i == IPPROTO_TCP)
+			continue;
+		if (inet_offloads[i] != NULL)
+			FAIL("IPv4 offload callbacks not removed for protocol %d",
+			      i);
+		if (inet6_offloads[i] != NULL)
+			FAIL("IPv6 offload callbacks not removed for protocol %d",
+			      i);
+	}
 	memset(inet_offloads, 0, sizeof(inet_offloads));
-	inet_offloads[IPPROTO_TCP] = (struct net_offload __rcu *) &tcp_offload;
 	memset(inet6_offloads, 0, sizeof(inet6_offloads));
-	inet6_offloads[IPPROTO_TCP] = (struct net_offload __rcu *)
-			&tcp_v6_offload;
 	jiffies = 1100;
+	nr_cpu_ids = 8;
 
 	count = unit_hash_size(skbs_in_use);
 	if (count > 0)
@@ -2941,6 +3189,11 @@ void mock_teardown(void)
 				mock_local_bh_disables);
 	mock_local_bh_disables = 0;
 
+	if (mock_local_bh_locks != 0)
+		FAIL(" %d local_lock_nested_bhs still active after test",
+				mock_local_bh_locks);
+	mock_local_bh_locks = 0;
+
 	if (mock_preempt_disables != 0)
 		FAIL(" %d preempt_disables still active after test",
 				mock_preempt_disables);
@@ -2951,6 +3204,100 @@ void mock_teardown(void)
 #endif /* See strip.py */
 
 	unit_hook_clear();
+}
+
+int mock_udp_create(struct net *net, struct udp_port_cfg *cfg,
+		    struct socket **result)
+{
+	struct socket *socket;
+	struct udp_sock *udp;
+
+	if (mock_log_udp)
+		unit_log_printf("; ", "udp_sock_create%c port %d%s%s%s%s",
+				cfg->family == AF_INET6 ? '6' : '4',
+				ntohs(cfg->local_udp_port),
+				cfg->use_udp_checksums ? " csum" : "",
+				cfg->ipv6_v6only ? " v6only" : "",
+				cfg->use_udp6_tx_checksums ? " tx_csum6" : "",
+				cfg->use_udp6_rx_checksums ? " rx_csum6" : "");
+	if (mock_check_error(&mock_udp_create_errors))
+		return -EADDRINUSE;
+	if (mock_num_udp_socks >= MOCK_MAX_UDP_SOCKS) {
+		FAIL(" too many UDP sockets created (max %d)",
+		     MOCK_MAX_UDP_SOCKS);
+		return -ENOMEM;
+	}
+	socket = malloc(sizeof(*socket));
+	udp = malloc(sizeof(*udp));
+	memset(socket, 0, sizeof(*socket));
+	memset(udp, 0, sizeof(*udp));
+	socket->sk = &udp->inet.sk;
+	socket->sk->sk_family = cfg->family;
+	socket->sk->sk_net.net = net;
+	mock_udp_socks[mock_num_udp_socks].socket = socket;
+	mock_udp_socks[mock_num_udp_socks].open = true;
+	mock_num_udp_socks++;
+	*result = socket;
+	return 0;
+}
+
+void mock_udp_log_xmit(struct sk_buff *skb, u8 tos)
+{
+	char buffer[300];
+	const char *prefix = mock_xmit_prios_offset ? " " : "";
+
+	if (unit_hash_size(spinlocks_held))
+		FAIL("UDP transmit invoked with spinlocks held");
+	if (!mock_active_rcu_locks)
+		FAIL("UDP transmit invoked without RCU protection");
+	mock_xmit_prios_offset += snprintf(
+		mock_xmit_prios + mock_xmit_prios_offset,
+		sizeof(mock_xmit_prios) - mock_xmit_prios_offset,
+		"%s%d", prefix, tos >> 5);
+	if (mock_xmit_log_verbose)
+		homa_print_packet(skb, buffer, sizeof(buffer));
+	else
+		homa_print_packet_short(skb, buffer, sizeof(buffer));
+	unit_log_printf("; ", "xmit %s", buffer);
+}
+
+/**
+ * mock_udp_push() - Add a UDP header to an outgoing packet, as
+ * udp_tunnel_xmit_skb and udp_tunnel6_xmit_skb do. If mock_log_udp is
+ * set, also log information about the packet.
+ * @skb:      Packet to which the header is added.
+ * @name:     Name of the function that is transmitting the packet.
+ * @tos:      TOS (or traffic class) for the packet.
+ * @label:    IPv6 flow label for the packet (0 for IPv4).
+ * @sport:    UDP source port.
+ * @dport:    UDP destination port.
+ * @nocheck:  True means the packet gets no UDP checksum.
+ */
+void mock_udp_push(struct sk_buff *skb, const char *name, u8 tos,
+		   __be32 label, __be16 sport, __be16 dport, bool nocheck)
+{
+	struct udphdr *udp = (struct udphdr *)skb_push(skb, sizeof(*udp));
+
+	skb_reset_transport_header(skb);
+	udp->source = sport;
+	udp->dest = dport;
+	udp->len = htons(skb->len);
+	udp->check = nocheck ? 0 : htons(0xabcd);
+	if (!mock_log_udp)
+		return;
+	unit_log_printf("; ", "%s %d->%d tos %d priority %u mark %u", name,
+			ntohs(sport), ntohs(dport), tos, skb->priority,
+			skb->mark);
+	if (nocheck)
+		unit_log_printf("", " nocheck");
+	if (skb->ip_summed == CHECKSUM_PARTIAL)
+		unit_log_printf("", "%s",
+				skb_checksum_start(skb) == (u8 *)udp &&
+				skb->csum_offset ==
+				offsetof(struct udphdr, check) ?
+				" csum_partial" : " bad_csum_location");
+	if (label)
+		unit_log_printf("", " label 0x%x", ntohl(label));
 }
 
 /**

@@ -10,7 +10,6 @@
 
 #ifndef __STRIP__ /* See strip.py */
 #include "homa_grant.h"
-#include "homa_hijack.h"
 #include "homa_offload.h"
 #include "homa_qdisc.h"
 #endif /* See strip.py */
@@ -45,7 +44,7 @@ static const struct proto_ops homa_proto_ops = {
 	.owner		   = THIS_MODULE,
 	.release	   = inet_release,
 	.bind		   = homa_bind,
-	.connect	   = inet_dgram_connect,
+	.connect	   = sock_no_connect,
 	.socketpair	   = sock_no_socketpair,
 	.accept		   = sock_no_accept,
 	.getname	   = inet_getname,
@@ -66,7 +65,7 @@ static const struct proto_ops homav6_proto_ops = {
 	.owner		   = THIS_MODULE,
 	.release	   = inet6_release,
 	.bind		   = homa_bind,
-	.connect	   = inet_dgram_connect,
+	.connect	   = sock_no_connect,
 	.socketpair	   = sock_no_socketpair,
 	.accept		   = sock_no_accept,
 	.getname	   = inet6_getname,
@@ -82,6 +81,31 @@ static const struct proto_ops homav6_proto_ops = {
 	.set_peek_off	   = sk_set_peek_off,
 };
 
+#if LINUX_VERSION_CODE < KERNEL_VERSION(7, 1, 0)
+#else
+/**
+ * homa_recvmsg_proto() - Adapts homa_recvmsg to kernels where
+ * proto.recvmsg has no addr_len argument: the handler must set
+ * msg->msg_namelen itself.
+ * @sk:      Socket on which the system call was invoked.
+ * @msg:     Controlling information for the receive.
+ * @len:     Total bytes of space available in msg->msg_iov.
+ * @flags:   Flags from system call.
+ * Return:   Same as homa_recvmsg.
+ */
+static int homa_recvmsg_proto(struct sock *sk, struct msghdr *msg,
+			      size_t len, int flags)
+{
+	int addr_len = 0;
+	int result;
+
+	result = homa_recvmsg(sk, msg, len, flags, &addr_len);
+	if (result >= 0)
+		msg->msg_namelen = addr_len;
+	return result;
+}
+#endif
+
 /* This structure also defines functions that handle various operations
  * on Homa sockets. However, these functions are lower-level than those
  * in homa_proto_ops: they are specific to the PF_INET or PF_INET6
@@ -92,13 +116,16 @@ static struct proto homa_prot = {
 	.name		   = "HOMA",
 	.owner		   = THIS_MODULE,
 	.close		   = homa_close,
-	.connect	   = ip4_datagram_connect,
 	.init		   = homa_socket,
 	.destroy	   = homa_sock_destroy,
 	.setsockopt	   = homa_setsockopt,
 	.getsockopt	   = homa_getsockopt,
 	.sendmsg	   = homa_sendmsg,
+#if LINUX_VERSION_CODE < KERNEL_VERSION(7, 1, 0)
 	.recvmsg	   = homa_recvmsg,
+#else
+	.recvmsg	   = homa_recvmsg_proto,
+#endif
 	.hash		   = homa_hash,
 	.unhash		   = homa_unhash,
 	.obj_size	   = sizeof(struct homa_sock),
@@ -109,13 +136,16 @@ static struct proto homav6_prot = {
 	.name		   = "HOMAv6",
 	.owner		   = THIS_MODULE,
 	.close		   = homa_close,
-	.connect	   = ip6_datagram_connect,
 	.init		   = homa_socket,
 	.destroy	   = homa_sock_destroy,
 	.setsockopt	   = homa_setsockopt,
 	.getsockopt	   = homa_getsockopt,
 	.sendmsg	   = homa_sendmsg,
+#if LINUX_VERSION_CODE < KERNEL_VERSION(7, 1, 0)
 	.recvmsg	   = homa_recvmsg,
+#else
+	.recvmsg	   = homa_recvmsg_proto,
+#endif
 	.hash		   = homa_hash,
 	.unhash		   = homa_unhash,
 	.obj_size	   = sizeof(struct homa_v6_sock),
@@ -140,26 +170,13 @@ static struct inet_protosw homav6_protosw = {
 	.flags             = INET_PROTOSW_REUSE,
 };
 
-/* This structure is used by IP to deliver incoming Homa packets to us. */
-static struct net_protocol homa_protocol = {
-	.handler =	homa_softirq,
-	.err_handler =	homa_err_handler_v4,
-	.no_policy =     1,
-};
-
-static struct inet6_protocol homav6_protocol = {
-	.handler =	homa_softirq,
-	.err_handler =	homa_err_handler_v6,
-	.flags =        INET6_PROTO_NOPOLICY | INET6_PROTO_FINAL,
-};
-
 #ifndef __STRIP__ /* See strip.py */
 /* Used to configure sysctl access to Homa configuration parameters. The
  * @data fields are actually offsets within a struct homa; these are converted
  * to pointers into a net-specific struct homa later.
  */
 #define OFFSET(field) ((void *)offsetof(struct homa, field))
-static struct ctl_table homa_ctl_table[] = {
+struct ctl_table homa_ctl_table[] = {
 	{
 		.procname	= "accept_bits",
 		.data		= OFFSET(accept_bits),
@@ -238,22 +255,15 @@ static struct ctl_table homa_ctl_table[] = {
 		.proc_handler	= homa_dointvec
 	},
 	{
-		.procname	= "gso_force_software",
-		.data		= OFFSET(gso_force_software),
-		.maxlen		= sizeof(int),
-		.mode		= 0644,
-		.proc_handler	= homa_dointvec
-	},
-	{
-		.procname	= "hijack_tcp",
-		.data		= OFFSET(hijack_tcp),
-		.maxlen		= sizeof(int),
-		.mode		= 0644,
-		.proc_handler	= homa_dointvec
-	},
-	{
 		.procname	= "link_mbps",
 		.data		= OFFSET(link_mbps),
+		.maxlen		= sizeof(int),
+		.mode		= 0644,
+		.proc_handler	= homa_dointvec
+	},
+	{
+		.procname	= "max_active_sched_tx",
+		.data		= OFFSET(max_active_sched_tx),
 		.maxlen		= sizeof(int),
 		.mode		= 0644,
 		.proc_handler	= homa_dointvec
@@ -312,7 +322,7 @@ static struct ctl_table homa_ctl_table[] = {
 		.data		= OFFSET(priority_map),
 		.maxlen		= HOMA_MAX_PRIORITIES * sizeof(int),
 		.mode		= 0644,
-		.proc_handler	= homa_dointvec
+		.proc_handler	= homa_sysctl_priority_map
 	},
 	{
 		.procname	= "request_ack_ticks",
@@ -339,13 +349,6 @@ static struct ctl_table homa_ctl_table[] = {
 		.procname	= "temp",
 		.data		= OFFSET(temp[0]),
 		.maxlen		= sizeof(((struct homa *)0)->temp),
-		.mode		= 0644,
-		.proc_handler	= homa_dointvec
-	},
-	{
-		.procname	= "timeout_resends",
-		.data		= OFFSET(timeout_resends),
-		.maxlen		= sizeof(int),
 		.mode		= 0644,
 		.proc_handler	= homa_dointvec
 	},
@@ -403,7 +406,7 @@ static struct ctl_table homa_ctl_table[] = {
 
 /* Sizes of the headers for each Homa packet type, in bytes. */
 #ifndef __STRIP__ /* See strip.py */
-static u16 header_lengths[] = {
+static const u16 header_lengths[] = {
 	sizeof(struct homa_data_hdr),
 	sizeof(struct homa_grant_hdr),
 	sizeof(struct homa_resend_hdr),
@@ -412,11 +415,10 @@ static u16 header_lengths[] = {
 	sizeof(struct homa_cutoffs_hdr),
 	sizeof(struct homa_freeze_hdr),
 	sizeof(struct homa_need_ack_hdr),
-	sizeof(struct homa_ack_hdr),
-	sizeof(struct homa_start_msg_hdr)
+	sizeof(struct homa_ack_hdr)
 };
 #else /* See strip.py */
-static u16 header_lengths[] = {
+static const u16 header_lengths[] = {
 	sizeof(struct homa_data_hdr),
 	0,
 	sizeof(struct homa_resend_hdr),
@@ -425,8 +427,7 @@ static u16 header_lengths[] = {
 	0,
 	0,
 	sizeof(struct homa_need_ack_hdr),
-	sizeof(struct homa_ack_hdr),
-	0
+	sizeof(struct homa_ack_hdr)
 };
 #endif /* See strip.py */
 
@@ -448,9 +449,7 @@ static struct hrtimer hrtimer;
 int __init homa_load(void)
 {
 	struct homa *homa = &homa_data;
-	bool init_protocol6 = false;
 	bool init_protosw6 = false;
-	bool init_protocol = false;
 	bool init_protosw = false;
 	bool init_net_ops = false;
 	bool init_proto6 = false;
@@ -459,7 +458,6 @@ int __init homa_load(void)
 	int status;
 
 	IF_NO_STRIP(bool init_metrics = false);
-	IF_NO_STRIP(bool init_offload = false);
 	IF_NO_STRIP(bool init_sysctl = false);
 	IF_NO_STRIP(bool init_qdisc = false);
 
@@ -481,27 +479,22 @@ int __init homa_load(void)
 #endif /* See strip.py */
 	BUILD_BUG_ON(sizeof(struct homa_need_ack_hdr) > HOMA_MAX_HEADER);
 	BUILD_BUG_ON(sizeof(struct homa_ack_hdr) > HOMA_MAX_HEADER);
-#ifndef __STRIP__ /* See strip.py */
-	BUILD_BUG_ON(sizeof(struct homa_start_msg_hdr) > HOMA_MAX_HEADER);
-#endif /* See strip.py */
 
 	/* Extra constraints on data packets:
 	 * - Ensure minimum header length so Homa doesn't have to worry about
 	 *   padding data packets.
-	 * - Make sure data packet headers are a multiple of 4 bytes (needed
-	 *   for TCP/TSO compatibility).
 	 */
 	BUILD_BUG_ON(sizeof(struct homa_data_hdr) < HOMA_MIN_PKT_LENGTH);
-	BUILD_BUG_ON((sizeof(struct homa_data_hdr) -
-		      sizeof(struct homa_seg_hdr)) & 0x3);
 
 #ifndef __STRIP__ /* See strip.py */
 	/* Homa requires at least 8 priority levels. */
 	BUILD_BUG_ON(HOMA_MAX_PRIORITIES < 8);
 #endif /* See strip.py */
 
-	/* Detect size changes in uAPI structs. */
-	BUILD_BUG_ON(sizeof(struct homa_sendmsg_args) != 24);
+	/* Detect size changes in wire formats and uAPI structs. */
+	BUILD_BUG_ON(sizeof(struct homa_common_hdr) != 13);
+	BUILD_BUG_ON(sizeof(struct homa_data_hdr) != 38);
+	BUILD_BUG_ON(sizeof(struct homa_sendmsg_args) != 32);
 	BUILD_BUG_ON(sizeof(struct homa_recvmsg_args) != 88);
 #ifndef __STRIP__ /* See strip.py */
 	BUILD_BUG_ON(sizeof(struct homa_abort_args) != 32);
@@ -509,9 +502,8 @@ int __init homa_load(void)
 
 #ifndef __UPSTREAM__ /* See strip.py */
 	pr_err("Homa module loading\n");
-	pr_notice("Homa structure sizes: homa_data_hdr %lu, homa_seg_hdr %lu, ack %lu, route %lu, peer %lu, ip_hdr %lu flowi %lu ipv6_hdr %lu, flowi6 %lu tcp_sock %lu homa_rpc %lu sk_buff %lu skb_shared_info %lu rcvmsg_control %lu union sockaddr_in_union %lu HOMA_MAX_BPAGES %u NR_CPUS %u nr_cpu_ids %u, MAX_NUMNODES %d\n",
+	pr_notice("Homa structure sizes: homa_data_hdr %lu, ack %lu, route %lu, peer %lu, ip_hdr %lu flowi %lu ipv6_hdr %lu, flowi6 %lu tcp_sock %lu homa_rpc %lu sk_buff %lu skb_shared_info %lu rcvmsg_control %lu union sockaddr_in_union %lu HOMA_MAX_BPAGES %u NR_CPUS %u nr_cpu_ids %u, MAX_NUMNODES %d\n",
 		  sizeof(struct homa_data_hdr),
-		  sizeof(struct homa_seg_hdr),
 		  sizeof(struct homa_ack),
 		  sizeof(struct homa_route),
 		  sizeof(struct homa_peer),
@@ -542,6 +534,11 @@ int __init homa_load(void)
 		goto error;
 	init_homa = true;
 
+#ifndef __STRIP__ /* See strip.py */
+	homa_offload_init();
+#endif /* See strip.py */
+
+	/* Packets can start arriving as soon as this is invoked. */
 	status = register_pernet_subsys(&homa_net_ops);
 	if (status != 0) {
 		pr_err("Homa got error from register_pernet_subsys: %d\n",
@@ -575,22 +572,6 @@ int __init homa_load(void)
 	}
 	init_protosw6 = true;
 
-	status = inet_add_protocol(&homa_protocol, IPPROTO_HOMA);
-	if (status != 0) {
-		pr_err("inet_add_protocol failed in %s: %d\n", __func__,
-		       status);
-		goto error;
-	}
-	init_protocol = true;
-
-	status = inet6_add_protocol(&homav6_protocol, IPPROTO_HOMA);
-	if (status != 0) {
-		pr_err("inet6_add_protocol failed in %s: %d\n",  __func__,
-		       status);
-		goto error;
-	}
-	init_protocol6 = true;
-
 #ifndef __STRIP__ /* See strip.py */
 	status = homa_metrics_init();
 	if (status != 0)
@@ -606,13 +587,6 @@ int __init homa_load(void)
 	}
 	init_sysctl = true;
 
-	status = homa_offload_init();
-	if (status != 0) {
-		pr_err("Homa couldn't init offloads\n");
-		goto error;
-	}
-	init_offload = true;
-
 	status = homa_qdisc_register();
 	if (status != 0) {
 		pr_err("Homa couldn't load its qdisc: error %d\n", status);
@@ -621,7 +595,7 @@ int __init homa_load(void)
 	init_qdisc = true;
 #endif /* See strip.py */
 
-	timer_kthread = kthread_run(homa_timer_main, homa, "homa_timer");
+	timer_kthread = kthread_create(homa_timer_main, homa, "homa_timer");
 	if (IS_ERR(timer_kthread)) {
 		status = PTR_ERR(timer_kthread);
 		pr_err("couldn't create Homa timer thread: error %d\n",
@@ -630,12 +604,10 @@ int __init homa_load(void)
 		goto error;
 	}
 
-#ifndef __STRIP__ /* See strip.py */
-	homa_hijack_init();
-#endif /* See strip.py */
 #ifndef __UPSTREAM__ /* See strip.py */
 	tt_set_temp(homa->temp);
 #endif /* See strip.py */
+	wake_up_process(timer_kthread);
 
 	return 0;
 
@@ -645,17 +617,11 @@ error:
 #ifndef __STRIP__ /* See strip.py */
 	if (init_qdisc)
 		homa_qdisc_unregister();
-	if (init_offload)
-		homa_offload_end();
 	if (init_sysctl)
 		unregister_net_sysctl_table(homa_ctl_header);
 	if (init_metrics)
 		homa_metrics_end();
 #endif /* See strip.py */
-	if (init_protocol)
-		inet_del_protocol(&homa_protocol, IPPROTO_HOMA);
-	if (init_protocol6)
-		inet6_del_protocol(&homav6_protocol, IPPROTO_HOMA);
 	if (init_protosw)
 		inet_unregister_protosw(&homa_protosw);
 	if (init_protosw6)
@@ -686,21 +652,14 @@ void __exit homa_unload(void)
 
 	pr_notice("Homa module unloading\n");
 
-#ifndef __STRIP__ /* See strip.py */
-	homa_hijack_end();
-#endif /* See strip.py */
 	if (timer_kthread)
 		kthread_stop(timer_kthread);
 #ifndef __STRIP__ /* See strip.py */
 	homa_qdisc_unregister();
-	if (homa_offload_end() != 0)
-		pr_err("Homa couldn't stop offloads\n");
 	unregister_net_sysctl_table(homa_ctl_header);
 	homa_metrics_end();
 #endif /* See strip.py */
-	inet_del_protocol(&homa_protocol, IPPROTO_HOMA);
 	inet_unregister_protosw(&homa_protosw);
-	inet6_del_protocol(&homav6_protocol, IPPROTO_HOMA);
 	inet6_unregister_protosw(&homav6_protosw);
 	proto_unregister(&homa_prot);
 	proto_unregister(&homav6_prot);
@@ -722,7 +681,7 @@ module_exit(homa_unload);
 int homa_net_start(struct net *net)
 {
 	pr_notice("Homa attaching to net namespace\n");
-	return homa_net_init(homa_net(net), &homa_data);
+	return homa_net_init(homa_net(net), &homa_data, net);
 }
 
 /**
@@ -754,18 +713,18 @@ int homa_bind(struct socket *sock, struct SOCKADDR *addr, int addr_len)
 	int port = 0;
 
 	if (unlikely(addr->sa_family != sock->sk->sk_family)) {
-		hsk->error_msg = "address family in bind address didn't match socket";
+		homa_sock_set_msg(hsk, "address family in bind address didn't match socket");
 		return -EAFNOSUPPORT;
 	}
 	if (addr_in->in6.sin6_family == AF_INET6) {
 		if (addr_len < sizeof(struct sockaddr_in6)) {
-			hsk->error_msg = "ipv6 address too short";
+			homa_sock_set_msg(hsk, "ipv6 address too short");
 			return -EINVAL;
 		}
 		port = ntohs(addr_in->in6.sin6_port);
 	} else if (addr_in->in4.sin_family == AF_INET) {
 		if (addr_len < sizeof(struct sockaddr_in)) {
-			hsk->error_msg = "ipv4 address too short";
+			homa_sock_set_msg(hsk, "ipv4 address too short");
 			return -EINVAL;
 		}
 		port = ntohs(addr_in->in4.sin_port);
@@ -823,12 +782,12 @@ int homa_ioc_abort(struct socket *sock, unsigned long arg)
 	int ret = 0;
 
 	if (unlikely(copy_from_user(&args, (void __user *)arg, sizeof(args)))) {
-		hsk->error_msg = "invalid address for homa_abort_args";
+		homa_sock_set_msg(hsk, "invalid address for homa_abort_args");
 		return -EFAULT;
 	}
 
 	if (args._pad1 || args._pad2[0] || args._pad2[1]) {
-		hsk->error_msg = "reserved fields in homa_abort_args must be zero";
+		homa_sock_set_msg(hsk, "reserved fields in homa_abort_args must be zero");
 		return -EINVAL;
 	}
 	if (args.id == 0) {
@@ -838,7 +797,7 @@ int homa_ioc_abort(struct socket *sock, unsigned long arg)
 
 	rpc = homa_rpc_find_client(hsk, args.id);
 	if (!rpc) {
-		hsk->error_msg = "RPC identifier did not match any existing RPC";
+		homa_sock_set_msg(hsk, "RPC identifier did not match any existing RPC");
 		return -EINVAL;
 	}
 	if (args.error == 0)
@@ -867,25 +826,25 @@ int homa_ioc_info(struct socket *sock, unsigned long arg)
 	struct homa_rpc_info rinfo;
 	struct homa_info hinfo;
 	struct homa_rpc *rpc;
+	char __user *dst;
 	int result = 0;
-	int bytes_avl;
+	u64 bytes_avl;
 	int num_rpcs;
-	char *dst;
 	int i;
 
 	if (unlikely(copy_from_user(&hinfo, (void __user *)arg,
 				    sizeof(hinfo)))) {
-		hsk->error_msg = "invalid address for homa_info";
+		homa_sock_set_msg(hsk, "invalid address for homa_info");
 		return -EFAULT;
 	}
 
 	if (!homa_protect_rpcs(hsk)) {
-		hsk->error_msg = "socket has been shut down";
+		homa_sock_set_msg(hsk, "socket has been shut down");
 		return -ESHUTDOWN;
 	}
 	hinfo.bpool_avail_bytes = homa_pool_avail_bytes(hsk->buffer_pool);
 	hinfo.port = hsk->port;
-	dst = (char *)hinfo.rpc_info;
+	dst = u64_to_user_ptr(hinfo.rpc_info);
 	bytes_avl = hinfo.rpc_info_length;
 	hinfo.num_rpcs = 0;
 
@@ -947,9 +906,8 @@ int homa_ioc_info(struct socket *sock, unsigned long arg)
 		homa_rpc_get_info(rpc, &rinfo);
 		homa_rpc_unlock(rpc);
 		if (dst && bytes_avl >= sizeof(rinfo) && result == 0) {
-			if (copy_to_user((void __user *)dst, &rinfo,
-					 sizeof(rinfo))) {
-				hsk->error_msg = "couldn't copy homa_rpc_info to user space: invalid or read-only address?";
+			if (copy_to_user(dst, &rinfo, sizeof(rinfo))) {
+				homa_sock_set_msg(hsk, "couldn't copy homa_rpc_info to user space: invalid or read-only address?");
 				result = -EFAULT;
 			}
 			dst += sizeof(rinfo);
@@ -959,12 +917,47 @@ int homa_ioc_info(struct socket *sock, unsigned long arg)
 	}
 	kfree(rpcs);
 
-	snprintf(hinfo.error_msg, HOMA_ERROR_MSG_SIZE, "%s", hsk->error_msg);
+	snprintf(hinfo.error_msg, HOMA_ERROR_MSG_SIZE, "%s",
+		 READ_ONCE(hsk->error_msg));
 
 	if (copy_to_user((void __user *)arg, &hinfo, sizeof(hinfo))) {
-		hsk->error_msg = "couldn't copy homa_info to user space: read-only address?";
+		homa_sock_set_msg(hsk, "couldn't copy homa_info to user space: read-only address?");
 		return -EFAULT;
 	}
+	return result;
+}
+
+/**
+ * homa_ioc_release() - Return receive buffers.
+ * @sock:   Socket owning the buffer pool.
+ * @arg:    Address of user-space homa_recvmsg_args; only num_bpages,
+ *          bpage_offsets, and reserved are used. The first num_bpages
+ *          entries in bpage_offsets will be released back to Homa; these
+ *          must have previously been owned by the application.
+ * Return:  zero on success or a negative errno.
+ */
+int homa_ioc_release(struct socket *sock, unsigned long arg)
+{
+	struct homa_sock *hsk = homa_sk(sock->sk);
+	struct homa_recvmsg_args args;
+	int result = 0;
+
+	if (copy_from_user(&args, (void __user *)arg, sizeof(args))) {
+		homa_sock_set_msg(hsk, "invalid address for HOMAIOCRELEASE arguments");
+		return -EFAULT;
+	}
+	if (args.reserved || args.num_bpages > HOMA_MAX_BPAGES) {
+		homa_sock_set_msg(hsk, "invalid HOMAIOCRELEASE arguments");
+		return -EINVAL;
+	}
+	if (!homa_pool_exists(hsk->buffer_pool)) {
+		homa_sock_set_msg(hsk, "SO_HOMA_RECVBUF socket option has not been set");
+		return -EINVAL;
+	}
+	result = homa_pool_free_bufs(hsk->buffer_pool, args.num_bpages,
+				     args.bpage_offsets);
+	if (result)
+		homa_sock_set_msg(hsk, "error while releasing buffer pages");
 	return result;
 }
 
@@ -997,9 +990,12 @@ int homa_ioctl(struct socket *sock, unsigned int cmd, unsigned long arg)
 		return 0;
 	}
 #endif /* See strip.py */
+	if (cmd == HOMAIOCRELEASE)
+		return homa_ioc_release(sock, arg);
 	if (cmd == HOMAIOCINFO)
 		return homa_ioc_info(sock, arg);
-	homa_sk(sock->sk)->error_msg = "ioctl opcode isn't supported by Homa";
+	homa_sock_set_msg(homa_sk(sock->sk),
+			  "ioctl opcode isn't supported by Homa");
 	return -EINVAL;
 }
 
@@ -1033,32 +1029,36 @@ int homa_setsockopt(struct sock *sk, int level, int optname,
 	int ret;
 
 	if (level != IPPROTO_HOMA) {
-		hsk->error_msg = "homa_setsockopt invoked with level not IPPROTO_HOMA";
+		homa_sock_set_msg(hsk, "homa_setsockopt invoked with level not IPPROTO_HOMA");
 		return -ENOPROTOOPT;
 	}
 
 	if (optname == SO_HOMA_RCVBUF) {
 		struct homa_rcvbuf_args args;
+		char probe;
 #ifndef __STRIP__ /* See strip.py */
 		u64 start = homa_clock();
 #endif /* See strip.py */
 
 		if (optlen != sizeof(struct homa_rcvbuf_args)) {
-			hsk->error_msg = "invalid optlen argument: must be sizeof(struct homa_rcvbuf_args)";
+			homa_sock_set_msg(hsk, "invalid optlen argument: must be sizeof(struct homa_rcvbuf_args)");
 			return -EINVAL;
 		}
 
 		if (copy_from_sockptr(&args, optval, optlen)) {
-			hsk->error_msg = "invalid address for homa_rcvbuf_args";
+			homa_sock_set_msg(hsk, "invalid address for homa_rcvbuf_args");
 			return -EFAULT;
 		}
 
 		/* Do a trivial test to make sure we can at least write the
-		 * first page of the region.
+		 * first page of the region. Write back the byte that is
+		 * already there, so the region is unchanged if we fail below.
 		 */
-		if (copy_to_user(u64_to_user_ptr(args.start), &args,
-				 sizeof(args))) {
-			hsk->error_msg = "receive buffer region is not writable";
+		if (copy_from_user(&probe, u64_to_user_ptr(args.start),
+				   sizeof(probe)) ||
+		    copy_to_user(u64_to_user_ptr(args.start), &probe,
+				 sizeof(probe))) {
+			homa_sock_set_msg(hsk, "receive buffer region is not writable");
 			return -EFAULT;
 		}
 
@@ -1071,12 +1071,12 @@ int homa_setsockopt(struct sock *sk, int level, int optname,
 		int arg;
 
 		if (optlen != sizeof(arg)) {
-			hsk->error_msg = "invalid optlen argument: must be sizeof(int)";
+			homa_sock_set_msg(hsk, "invalid optlen argument: must be sizeof(int)");
 			return -EINVAL;
 		}
 
 		if (copy_from_sockptr(&arg, optval, optlen)) {
-			hsk->error_msg = "invalid address for SO_HOMA_SERVER value";
+			homa_sock_set_msg(hsk, "invalid address for SO_HOMA_SERVER value");
 			return -EFAULT;
 		}
 
@@ -1086,7 +1086,8 @@ int homa_setsockopt(struct sock *sk, int level, int optname,
 			hsk->is_server = false;
 		ret = 0;
 	} else {
-		hsk->error_msg = "setsockopt option not supported by Homa";
+		homa_sock_set_msg(hsk,
+				  "setsockopt option not supported by Homa");
 		ret = -ENOPROTOOPT;
 	}
 	return ret;
@@ -1114,17 +1115,17 @@ int homa_getsockopt(struct sock *sk, int level, int optname,
 	int len;
 
 	if (copy_from_sockptr(&len, USER_SOCKPTR(optlen), sizeof(int))) {
-		hsk->error_msg = "invalid address for optlen argument to getsockopt";
+		homa_sock_set_msg(hsk, "invalid address for optlen argument to getsockopt");
 		return -EFAULT;
 	}
 
 	if (level != IPPROTO_HOMA) {
-		hsk->error_msg = "homa_getsockopt invoked with level not IPPROTO_HOMA";
+		homa_sock_set_msg(hsk, "homa_getsockopt invoked with level not IPPROTO_HOMA");
 		return -ENOPROTOOPT;
 	}
 	if (optname == SO_HOMA_RCVBUF) {
 		if (len < sizeof(rcvbuf_args)) {
-			hsk->error_msg = "invalid optlen argument: must be sizeof(struct homa_rcvbuf_args)";
+			homa_sock_set_msg(hsk, "invalid optlen argument: must be sizeof(struct homa_rcvbuf_args)");
 			return -EINVAL;
 		}
 
@@ -1135,7 +1136,7 @@ int homa_getsockopt(struct sock *sk, int level, int optname,
 		result = &rcvbuf_args;
 	} else if (optname == SO_HOMA_SERVER) {
 		if (len < sizeof(is_server)) {
-			hsk->error_msg = "invalid optlen argument: must be sizeof(int)";
+			homa_sock_set_msg(hsk, "invalid optlen argument: must be sizeof(int)");
 			return -EINVAL;
 		}
 
@@ -1143,17 +1144,18 @@ int homa_getsockopt(struct sock *sk, int level, int optname,
 		len = sizeof(is_server);
 		result = &is_server;
 	} else {
-		hsk->error_msg = "getsockopt option not supported by Homa";
+		homa_sock_set_msg(hsk,
+				  "getsockopt option not supported by Homa");
 		return -ENOPROTOOPT;
 	}
 
 	if (copy_to_sockptr(USER_SOCKPTR(optlen), &len, sizeof(int))) {
-		hsk->error_msg = "couldn't update optlen argument to getsockopt: read-only?";
+		homa_sock_set_msg(hsk, "couldn't update optlen argument to getsockopt: read-only?");
 		return -EFAULT;
 	}
 
 	if (copy_to_sockptr(USER_SOCKPTR(optval), result, len)) {
-		hsk->error_msg = "couldn't update optval argument to getsockopt: read-only?";
+		homa_sock_set_msg(hsk, "couldn't update optval argument to getsockopt: read-only?");
 		return -EFAULT;
 	}
 
@@ -1164,8 +1166,8 @@ int homa_getsockopt(struct sock *sk, int level, int optname,
  * homa_sendmsg() - Send a request or response message on a Homa socket.
  * @sk:     Socket on which the system call was invoked.
  * @msg:    Structure describing the message to send; the msg_control
- *          field points to additional information.
- * @length: Number of bytes of the message.
+ *          field holds a struct homa_sendmsg_args.
+ * @length: Number of bytes in the message.
  * Return:  0 on success, otherwise a negative errno. Sets hsk->error_msg
  *          on errors.
  */
@@ -1176,6 +1178,7 @@ int homa_sendmsg(struct sock *sk, struct msghdr *msg, size_t length)
 	union sockaddr_in_union *addr;
 	struct homa_rpc *rpc = NULL;
 	int result = 0;
+	u64 id = 0;
 
 	IF_NO_STRIP(u64 start = homa_clock());
 	IF_NO_STRIP(u64 finish);
@@ -1187,26 +1190,23 @@ int homa_sendmsg(struct sock *sk, struct msghdr *msg, size_t length)
 
 	addr = (union sockaddr_in_union *)msg->msg_name;
 	if (!addr) {
-		hsk->error_msg = "no msg_name passed to sendmsg";
+		homa_sock_set_msg(hsk, "no msg_name passed to sendmsg");
 		result = -EINVAL;
 		goto error;
 	}
 
-	if (unlikely(!msg->msg_control_is_user)) {
-		tt_record("homa_sendmsg error: !msg->msg_control_is_user");
-		hsk->error_msg = "msg_control argument for sendmsg isn't in user space";
+	/* Validate msg_control (it better have been copied to kernel space). */
+	if (unlikely(msg->msg_control_is_user || !msg->msg_control ||
+		     msg->msg_controllen != sizeof(args))) {
+		homa_sock_set_msg(hsk, "invalid msg_controllen in sendmsg");
 		result = -EINVAL;
 		goto error;
 	}
-	if (unlikely(copy_from_user(&args, (void __user *)msg->msg_control,
-				    sizeof(args)))) {
-		hsk->error_msg = "invalid address for msg_control argument to sendmsg";
-		result = -EFAULT;
-		goto error;
-	}
+	memcpy(&args, msg->msg_control, sizeof(args));
+	id = args.id;
 	if (args.flags & ~HOMA_SENDMSG_VALID_FLAGS ||
 	    args.reserved != 0) {
-		hsk->error_msg = "reserved fields in homa_sendmsg_args must be zero";
+		homa_sock_set_msg(hsk, "reserved fields in homa_sendmsg_args must be zero");
 		result = -EINVAL;
 		goto error;
 	}
@@ -1219,30 +1219,30 @@ int homa_sendmsg(struct sock *sk, struct msghdr *msg, size_t length)
 	}
 
 	if (addr->sa.sa_family != sk->sk_family) {
-		hsk->error_msg = "address family in sendmsg address must match the socket";
+		homa_sock_set_msg(hsk, "address family in sendmsg address must match the socket");
 		result = -EAFNOSUPPORT;
 		goto error;
 	}
 	if (msg->msg_namelen < sizeof(struct sockaddr_in) ||
 	    (msg->msg_namelen < sizeof(struct sockaddr_in6) &&
 	     addr->in6.sin6_family == AF_INET6)) {
-		hsk->error_msg = "msg_namelen too short";
+		homa_sock_set_msg(hsk, "msg_namelen too short");
 		result = -EINVAL;
 		goto error;
 	}
 
 	if (unlikely(msg->msg_iter.count == 0)) {
-		hsk->error_msg = "message has length zero";
+		homa_sock_set_msg(hsk, "message has length zero");
 		result = -EINVAL;
 		goto error;
 	}
 	if (unlikely(msg->msg_iter.count > HOMA_MAX_MESSAGE_LENGTH)) {
-		hsk->error_msg = "message length exceeded HOMA_MAX_MESSAGE_LENGTH";
+		homa_sock_set_msg(hsk, "message length exceeded HOMA_MAX_MESSAGE_LENGTH");
 		result = -EINVAL;
 		goto error;
 	}
 
-	if (!args.id) {
+	if (!id) {
 		/* This is a request message. */
 		rpc = homa_rpc_alloc_client(hsk, addr);
 		if (IS_ERR(rpc)) {
@@ -1263,21 +1263,17 @@ int homa_sendmsg(struct sock *sk, struct msghdr *msg, size_t length)
 		result = homa_message_out_init(rpc, msg->msg_iter.count);
 		if (result)
 			goto error;
-#ifndef __STRIP__ /* See strip.py */
-		if (rpc->msgout.granted == 0)
-			homa_xmit_start_msg(rpc, msg->msg_iter.count);
-#endif /* See strip.py */
 		result = homa_tx_copy_from_user(rpc, &msg->msg_iter, true);
 		if (result)
 			goto error;
-		homa_xmit_data(rpc);
-		args.id = rpc->id;
+		id = rpc->id;
 		homa_rpc_unlock(rpc); /* Locked by homa_rpc_alloc_client. */
 
-		if (unlikely(copy_to_user((void __user *)msg->msg_control,
-					  &args, sizeof(args)))) {
+		if (args.id_out &&
+		    unlikely(copy_to_user(u64_to_user_ptr(args.id_out),
+					  &id, sizeof(id)))) {
 			homa_rpc_lock(rpc);
-			hsk->error_msg = "couldn't update homa_sendmsg_args argument to sendmsg: read-only?";
+			homa_sock_set_msg(hsk, "couldn't store RPC id at id_out for sendmsg");
 			result = -EFAULT;
 			goto error;
 		}
@@ -1294,15 +1290,15 @@ int homa_sendmsg(struct sock *sk, struct msghdr *msg, size_t length)
 
 		INC_METRIC(reply_calls, 1);
 		tt_record4("homa_sendmsg response, id %llu, port %d, pid %d, length %d",
-			   args.id, hsk->port, current->pid, length);
+			   id, hsk->port, current->pid, length);
 		if (args.completion_cookie != 0) {
-			hsk->error_msg = "completion_cookie must be zero when sending responses";
+			homa_sock_set_msg(hsk, "completion_cookie must be zero when sending responses");
 			result = -EINVAL;
 			goto error;
 		}
 		canonical_dest = canonical_ipv6_addr(addr);
 
-		rpc = homa_rpc_find_server(hsk, &canonical_dest, args.id);
+		rpc = homa_rpc_find_server(hsk, &canonical_dest, id);
 		if (!rpc) {
 			/* Return without an error if the RPC doesn't exist;
 			 * this could be totally valid (e.g. client is
@@ -1312,12 +1308,12 @@ int homa_sendmsg(struct sock *sk, struct msghdr *msg, size_t length)
 		}
 		homa_rpc_hold(rpc);
 		if (rpc->error) {
-			hsk->error_msg = "RPC has failed, so can't send response";
+			homa_sock_set_msg(hsk, "RPC has failed, so can't send response");
 			result = rpc->error;
 			goto error;
 		}
 		if (rpc->state != RPC_IN_SERVICE) {
-			hsk->error_msg = "RPC is not in a state where a response can be sent";
+			homa_sock_set_msg(hsk, "RPC is not in a state where a response can be sent");
 			result = -EINVAL;
 			goto error_dont_end_rpc;
 		}
@@ -1326,16 +1322,11 @@ int homa_sendmsg(struct sock *sk, struct msghdr *msg, size_t length)
 		result = homa_message_out_init(rpc, msg->msg_iter.count);
 		if (result)
 			goto error;
-#ifndef __STRIP__ /* See strip.py */
-		if (rpc->msgout.granted == 0)
-			homa_xmit_start_msg(rpc, msg->msg_iter.count);
-#endif /* See strip.py */
 		result = homa_tx_copy_from_user(rpc, &msg->msg_iter, true);
 		if (result && rpc->state != RPC_DEAD) {
-			hsk->error_msg = "error copying response message data from user space";
+			homa_sock_set_msg(hsk, "error copying response message data from user space");
 			goto error;
 		}
-		homa_xmit_data(rpc);
 		homa_rpc_put(rpc);
 		homa_rpc_unlock(rpc); /* Locked by homa_rpc_find_server. */
 #ifndef __STRIP__ /* See strip.py */
@@ -1345,8 +1336,8 @@ int homa_sendmsg(struct sock *sk, struct msghdr *msg, size_t length)
 		INC_METRIC(server_responses_started, 1);
 		INC_METRIC(server_response_bytes_started, length);
 	}
-	tt_record1("homa_sendmsg finished, id %d", args.id);
-	return 0;
+	tt_record1("homa_sendmsg finished, id %d", id);
+	return length;
 
 error:
 	if (rpc)
@@ -1360,7 +1351,7 @@ error_dont_end_rpc:
 		homa_rpc_unlock(rpc);
 	}
 	tt_record2("homa_sendmsg returning error %d for id %d",
-		   result, args.id);
+		   result, id);
 	return result;
 }
 
@@ -1396,32 +1387,32 @@ int homa_recvmsg(struct sock *sk, struct msghdr *msg, size_t len, int flags,
 		/* This test isn't strictly necessary, but it provides a
 		 * hook for testing kernel call times.
 		 */
-		hsk->error_msg = "no msg_control passed to recvmsg";
+		homa_sock_set_msg(hsk, "no msg_control passed to recvmsg");
 		return -EINVAL;
 	}
 	if (msg->msg_controllen != sizeof(control)) {
-		hsk->error_msg = "invalid msg_controllen in recvmsg";
+		homa_sock_set_msg(hsk, "invalid msg_controllen in recvmsg");
 		return -EINVAL;
 	}
-	if (unlikely(copy_from_user(&control, (void __user *)msg->msg_control,
+	if (unlikely(copy_from_user(&control, msg->msg_control_user,
 				    sizeof(control)))) {
-		hsk->error_msg = "invalid address for msg_control argument to recvmsg";
+		homa_sock_set_msg(hsk, "invalid address for msg_control argument to recvmsg");
 		return -EFAULT;
 	}
 	control.completion_cookie = 0;
 
 	if (control.num_bpages > HOMA_MAX_BPAGES) {
-		hsk->error_msg = "num_pages exceeds HOMA_MAX_BPAGES";
+		homa_sock_set_msg(hsk, "num_pages exceeds HOMA_MAX_BPAGES");
 		result = -EINVAL;
 		goto done;
 	}
 	if (control.reserved != 0) {
-		hsk->error_msg = "reserved fields in homa_recvmsg_args must be zero";
+		homa_sock_set_msg(hsk, "reserved fields in homa_recvmsg_args must be zero");
 		result = -EINVAL;
 		goto done;
 	}
-	if (!hsk->buffer_pool) {
-		hsk->error_msg = "SO_HOMA_RECVBUF socket option has not been set";
+	if (!homa_pool_exists(hsk->buffer_pool)) {
+		homa_sock_set_msg(hsk, "SO_HOMA_RECVBUF socket option has not been set");
 		result = -EINVAL;
 		goto done;
 	}
@@ -1429,7 +1420,7 @@ int homa_recvmsg(struct sock *sk, struct msghdr *msg, size_t len, int flags,
 				     control.bpage_offsets);
 	control.num_bpages = 0;
 	if (result != 0) {
-		hsk->error_msg = "error while releasing buffer pages";
+		homa_sock_set_msg(hsk, "error while releasing buffer pages");
 		goto done;
 	}
 
@@ -1437,14 +1428,15 @@ int homa_recvmsg(struct sock *sk, struct msghdr *msg, size_t len, int flags,
 	if (control.id != 0) {
 		rpc = homa_rpc_find_client(hsk, control.id); /* Locks RPC. */
 		if (!rpc) {
-			hsk->error_msg = "invalid RPC id passed to recvmsg";
+			homa_sock_set_msg(hsk,
+					  "invalid RPC id passed to recvmsg");
 			result = -EINVAL;
 			goto done;
 		}
 		homa_rpc_hold(rpc);
 		result = homa_wait_private(rpc, nonblocking);
 		if (result != 0) {
-			hsk->error_msg = "error while waiting for private RPC to complete";
+			homa_sock_set_msg(hsk, "error while waiting for private RPC to complete");
 			control.id = 0;
 			goto done;
 		}
@@ -1455,14 +1447,14 @@ int homa_recvmsg(struct sock *sk, struct msghdr *msg, size_t len, int flags,
 			 * prevented us from finding an RPC to return. Errors
 			 * in the RPC itself are handled below.
 			 */
-			hsk->error_msg = "error while waiting for shared RPC to complete";
+			homa_sock_set_msg(hsk, "error while waiting for shared RPC to complete");
 			result = PTR_ERR(rpc);
 			rpc = NULL;
 			goto done;
 		}
 	}
 	if (rpc->error) {
-		hsk->error_msg = "RPC failed";
+		homa_sock_set_msg(hsk, "RPC failed");
 		result = rpc->error;
 	} else {
 		result = rpc->msgin.length;
@@ -1498,21 +1490,27 @@ int homa_recvmsg(struct sock *sk, struct msghdr *msg, size_t len, int flags,
 		memcpy(control.bpage_offsets, rpc->msgin.bpage_offsets,
 		       sizeof(rpc->msgin.bpage_offsets));
 	}
-	memset(msg->msg_name, 0, msg->msg_namelen);
-	if (sk->sk_family == AF_INET6) {
-		struct sockaddr_in6 *in6 = msg->msg_name;
+	/* Multishot recvmsg leaves msg_name NULL when namelen is 0. */
+	if (msg->msg_name) {
+		if (sk->sk_family == AF_INET6) {
+			struct sockaddr_in6 *in6 = msg->msg_name;
 
-		in6->sin6_family = AF_INET6;
-		in6->sin6_port = htons(rpc->dport);
-		in6->sin6_addr = rpc->route->peer->addr;
-		*addr_len = sizeof(*in6);
-	} else {
-		struct sockaddr_in *in4 = msg->msg_name;
+			memset(in6, 0, sizeof(*in6));
+			in6->sin6_family = AF_INET6;
+			in6->sin6_port = htons(rpc->dport);
+			in6->sin6_addr = rpc->route->peer->addr;
+			*addr_len = sizeof(*in6);
+		} else {
+			struct sockaddr_in *in4 = msg->msg_name;
+			struct in6_addr *ip6;
 
-		in4->sin_family = AF_INET;
-		in4->sin_port = htons(rpc->dport);
-		in4->sin_addr.s_addr = ipv6_to_ipv4(rpc->route->peer->addr);
-		*addr_len = sizeof(*in4);
+			memset(in4, 0, sizeof(*in4));
+			in4->sin_family = AF_INET;
+			in4->sin_port = htons(rpc->dport);
+			ip6 = &rpc->route->peer->addr;
+			in4->sin_addr.s_addr = ipv6_to_ipv4(*ip6);
+			*addr_len = sizeof(*in4);
+		}
 	}
 
 	if (result < 0) {
@@ -1523,7 +1521,7 @@ int homa_recvmsg(struct sock *sk, struct msghdr *msg, size_t len, int flags,
 		 */
 		rpc->msgin.num_bpages = 0;
 		if (homa_is_client(rpc->id)) {
-			homa_peer_add_ack(rpc);
+			homa_route_add_ack(rpc);
 			homa_rpc_end(rpc);
 		} else {
 			rpc->state = RPC_IN_SERVICE;
@@ -1549,9 +1547,9 @@ done:
 			break;
 	}
 
-	if (unlikely(copy_to_user((__force void __user *)msg->msg_control,
+	if (unlikely(copy_to_user(msg->msg_control_user,
 				  &control, sizeof(control)))) {
-		hsk->error_msg = "couldn't update homa_recvmsg_args argument to recvmsg: read-only?";
+		homa_sock_set_msg(hsk, "couldn't update homa_recvmsg_args argument to recvmsg: read-only?");
 		result = -EFAULT;
 	}
 
@@ -1585,16 +1583,17 @@ void homa_unhash(struct sock *sk)
 /**
  * homa_softirq() - This function is invoked at SoftIRQ level to handle
  * incoming packets.
- * @skb:   The incoming packet.
+ * @sk:    UDP tunneling socket that received @skb; not used.
+ * @skb:   The incoming packet. It may have a frag_list of additional
+ *         packets.
  * Return: Always 0
  */
-int homa_softirq(struct sk_buff *skb)
+int homa_softirq(struct sock *sk, struct sk_buff *skb)
 {
 	struct sk_buff *packets, *other_pkts, *next;
 	struct sk_buff **prev_link, **other_link;
 	enum skb_drop_reason reason;
 	struct homa_common_hdr *h;
-	int header_offset;
 
 	IF_NO_STRIP(struct homa *homa = homa_net(dev_net(skb->dev))->homa);
 	IF_NO_STRIP(u64 start);
@@ -1619,42 +1618,23 @@ int homa_softirq(struct sk_buff *skb)
 	for (skb = packets; skb; skb = next) {
 		next = skb->next;
 
-		/* Make the header available at skb->data, even if the packet
-		 * is fragmented. One complication: it's possible that the IP
-		 * header hasn't yet been removed (this happens for GRO packets
-		 * on the frag_list, since they aren't handled explicitly by IP.
-		 */
 		if (!homa_make_header_avl(skb)) {
 #ifndef __STRIP__ /* See strip.py */
-			if (homa->verbose)
-				pr_notice("Homa can't handle fragmented packet (no space for header); discarding\n");
-#endif /* See strip.py */
-			UNIT_LOG("", "pskb discard");
-			reason = SKB_DROP_REASON_HDR_TRUNC;
-			goto discard;
-		}
-		header_offset = skb_transport_header(skb) - skb->data;
-		if (header_offset)
-			__skb_pull(skb, header_offset);
+			if (homa->verbose) {
+				struct in6_addr saddr;
 
-		/* Reject packets that are too short or have bogus types. */
-		h = (struct homa_common_hdr *)skb->data;
-		if (unlikely(skb->len < sizeof(struct homa_common_hdr) ||
-			     h->type < DATA || h->type > MAX_OP ||
-			     skb->len < header_lengths[h->type - DATA])) {
-#ifndef __STRIP__ /* See strip.py */
-			const struct in6_addr saddr =
-					skb_canonical_ipv6_saddr(skb);
-			if (homa->verbose)
-				pr_warn("Homa %s packet from %s too short: %d bytes\n",
+				saddr = skb_canonical_ipv6_saddr(skb);
+				h = homa_header(skb);
+				pr_warn("Homa %s packet from %s too short or bogus type: %d bytes\n",
 					homa_symbol_for_type(h->type),
 					homa_print_ipv6_addr(&saddr),
-					skb->len - header_offset);
+					skb->len - (int)((u8 *)h - skb->data));
+			}
 #endif /* See strip.py */
-			INC_METRIC(short_packets, 1);
 			reason = SKB_DROP_REASON_PKT_TOO_SMALL;
 			goto discard;
 		}
+		h = homa_header(skb);
 
 #ifndef __UPSTREAM__ /* See strip.py */
 		/* Check for FREEZE here, rather than in homa_incoming.c, so
@@ -1662,8 +1642,10 @@ int homa_softirq(struct sk_buff *skb)
 		 */
 		if (unlikely(h->type == FREEZE)) {
 			if (!atomic_read(&tt_frozen)) {
-				homa_rpc_log_active_tt(homa_net(
-						dev_net(skb->dev))->homa, 0);
+				struct homa *homa;
+
+				homa = homa_net(dev_net(skb->dev))->homa;
+				homa_rpc_log_active_tt(homa, 0);
 				tt_record4("Freezing because of request on port %d from 0x%x:%d, id %d",
 					   ntohs(h->dport),
 					   tt_addr(skb_canonical_ipv6_saddr(skb)),
@@ -1711,10 +1693,10 @@ discard:
 		saddr = skb_canonical_ipv6_saddr(skb);
 		other_pkts = NULL;
 		other_link = &other_pkts;
-		h = (struct homa_common_hdr *)skb->data;
+		h = homa_header(skb);
 		for (skb2 = skb->next; skb2; skb2 = next) {
 			next = skb2->next;
-			h2 = (struct homa_common_hdr *)skb2->data;
+			h2 = homa_header(skb2);
 			if (h2->sender_id == h->sender_id) {
 				saddr2 = skb_canonical_ipv6_saddr(skb2);
 				if (ipv6_addr_equal(&saddr, &saddr2)) {
@@ -1732,99 +1714,16 @@ discard:
 		UNIT_LOG("; ", "homa_softirq id %lld, offsets",
 			 homa_local_id(h->sender_id));
 		for (skb2 = packets; skb2; skb2 = skb2->next) {
-			struct homa_data_hdr *h3 = (struct homa_data_hdr *)
-					skb2->data;
-			UNIT_LOG("", " %d", ntohl(h3->seg.offset));
+			struct homa_data_hdr *h3 = homa_header(skb2);
+
+			UNIT_LOG("", " %d", ntohl(h3->offset));
 		}
 #endif /* __UNIT_TEST__ */
 		homa_dispatch_pkts(packets);
 		packets = other_pkts;
 	}
 
-#ifndef __STRIP__ /* See strip.py */
-	atomic_dec(&per_cpu(homa_offload_core, raw_smp_processor_id()).softirq_backlog);
-#endif /* See strip.py */
 	INC_METRIC(softirq_cycles, homa_clock() - start);
-	return 0;
-}
-
-/**
- * homa_err_handler_v4() - Invoked by IP to handle an incoming error
- * packet, such as ICMP UNREACHABLE.
- * @skb:    The incoming packet; skb->data points to the byte just after
- *          the ICMP header (the first byte of the embedded packet IP header).
- * @skb:   The incoming packet.
- * @info:  Information about the error that occurred?
- *
- * Return: zero, or a negative errno if the error couldn't be handled here.
- */
-int homa_err_handler_v4(struct sk_buff *skb, u32 info)
-{
-	struct homa *homa = homa_net(dev_net(skb->dev))->homa;
-	const struct icmphdr *icmp = icmp_hdr(skb);
-	struct in6_addr daddr;
-	int type = icmp->type;
-	int code = icmp->code;
-	struct iphdr *iph;
-	int error = 0;
-	int port = 0;
-
-	iph = (struct iphdr *)(skb->data);
-	ipv6_addr_set_v4mapped(iph->daddr, &daddr);
-	if (type == ICMP_DEST_UNREACH && code == ICMP_PORT_UNREACH) {
-		struct homa_common_hdr *h = (struct homa_common_hdr *)(skb->data
-				+ iph->ihl * 4);
-
-		port = ntohs(h->dport);
-		error = -ENOTCONN;
-	} else if (type == ICMP_DEST_UNREACH) {
-		if (code == ICMP_PROT_UNREACH)
-			error = -EPROTONOSUPPORT;
-		else
-			error = -EHOSTUNREACH;
-	} else {
-		pr_notice("%s invoked with info %x, ICMP type %d, ICMP code %d\n",
-			  __func__, info, type, code);
-	}
-	if (error != 0)
-		homa_abort_rpcs(homa, &daddr, port, error);
-	return 0;
-}
-
-/**
- * homa_err_handler_v6() - Invoked by IP to handle an incoming error
- * packet, such as ICMP UNREACHABLE.
- * @skb:    The incoming packet; skb->data points to the byte just after
- *          the ICMP header (the first byte of the embedded packet IP header).
- * @opt:    Not used.
- * @type:   Type of ICMP packet.
- * @code:   Additional information about the error.
- * @offset: Total length of IPv6 header, including any extension headers.
- * @info:   Information about the error that occurred?
- *
- * Return: zero, or a negative errno if the error couldn't be handled here.
- */
-int homa_err_handler_v6(struct sk_buff *skb, struct inet6_skb_parm *opt,
-			u8 type,  u8 code,  int offset,  __be32 info)
-{
-	const struct ipv6hdr *iph = (const struct ipv6hdr *)skb->data;
-	struct homa *homa = homa_net(dev_net(skb->dev))->homa;
-	int error = 0;
-	int port = 0;
-
-	if (type == ICMPV6_DEST_UNREACH && code == ICMPV6_PORT_UNREACH) {
-		const struct homa_common_hdr *h;
-
-		h = (struct homa_common_hdr *)(skb->data + offset);
-		port = ntohs(h->dport);
-		error = -ENOTCONN;
-	} else if (type == ICMPV6_DEST_UNREACH && code == ICMPV6_ADDR_UNREACH) {
-		error = -EHOSTUNREACH;
-	} else if (type == ICMPV6_PARAMPROB && code == ICMPV6_UNK_NEXTHDR) {
-		error = -EPROTONOSUPPORT;
-	}
-	if (error != 0)
-		homa_abort_rpcs(homa, &iph->daddr, port, error);
 	return 0;
 }
 
@@ -1850,13 +1749,18 @@ __poll_t homa_poll(struct file *file, struct socket *sock,
 	tt_record2("homa_poll found sk_wmem_alloc %d, sk_sndbuf %d",
 		   refcount_read(&hsk->sock.sk_wmem_alloc),
 		   hsk->sock.sk_sndbuf);
-	if (homa_sock_wmem_avl(hsk))
+	if (homa_sock_wmem_avl(hsk)) {
 		mask |= EPOLLOUT | EPOLLWRNORM;
-	else
+	} else {
 		set_bit(HOMA_SOCK_NOSPACE, &hsk->flags);
+		sk_set_bit(SOCKWQ_ASYNC_NOSPACE, &hsk->sock);
+	}
 
+	/* These flags mimic what datagram_poll does when sk_shutdown is
+	 * SHUTDOWN_MASK.
+	 */
 	if (hsk->shutdown)
-		mask |= EPOLLIN;
+		mask |= EPOLLIN | EPOLLRDNORM | EPOLLRDHUP | EPOLLHUP;
 
 	if (!list_empty(&hsk->ready_rpcs))
 		mask |= EPOLLIN | EPOLLRDNORM;
@@ -1871,9 +1775,11 @@ __poll_t homa_poll(struct file *file, struct socket *sock,
  * that depend on the modified value.
  * @table:    sysctl table describing value to be read or written.
  * @write:    Nonzero means value is being written, 0 means read.
- * @buffer:   Address in user space of the input/output data.
- * @lenp:     Not exactly sure.
- * @ppos:     Not exactly sure.
+ * @buffer:   Address in kernel space of the input/output data.
+ * @lenp:     Points to available space in buffer; must be modified to hold
+ *            number of bytes actually read or written.
+ * @ppos:     File pointer; must be incremented by number of bytes read
+ *            or written.
  *
  * Return: 0 for success, nonzero for error.
  */
@@ -1892,6 +1798,52 @@ int homa_dointvec(const struct ctl_table *table, int write,
 
 	result = proc_dointvec(&table_copy, write, buffer, lenp, ppos);
 	if (write) {
+		/* Clamp values to appropriate ranges to avoid errors. */
+		if (homa->accept_bits < 0)
+			homa->accept_bits = 0;
+		if (homa->bpage_lease_usecs < 0)
+			homa->bpage_lease_usecs = 0;
+		/* busy_usecs:          no constraints */
+		/* cutoff_version:      no constraints */
+		if (homa->dead_frags_limit < 0)
+			homa->dead_frags_limit = 0;
+		if (homa->drop_bits < 0)
+			homa->drop_bits = 0;
+		/* gro_busy_usecs:      no constraints */
+		/* gro_policy:          no constraints */
+		if (homa->link_mbps < 1)
+			homa->link_mbps = 1;
+		if (homa->max_active_sched_tx < 1)
+			homa->max_active_sched_tx = 1;
+		if (homa->max_dead_frags < 0)
+			homa->max_dead_frags = 0;
+		if (homa->max_gro_skbs < 1)
+			homa->max_gro_skbs = 1;
+		/* max_gso_size:        no constraints */
+		if (homa->max_sched_prio < 0)
+			homa->max_sched_prio = 0;
+		/* next_id:             no constraints */
+		if (homa->num_priorities < 1)
+			homa->num_priorities = 1;
+		if (homa->num_priorities > HOMA_MAX_PRIORITIES)
+			homa->num_priorities = HOMA_MAX_PRIORITIES;
+		if (homa->poll_usecs < 0)
+			homa->poll_usecs = 0;
+		/* priority_map:        handled by homa_dointvec_priority_map */
+		/* request_ack_ticks:   no constraints */
+		if (homa->resend_interval < 1)
+			homa->resend_interval = 1;
+		/* timeout_ticks:       no constraints */
+		if (homa->tx_page_frees_per_sec < 1)
+			homa->tx_page_frees_per_sec = 1;
+		if (homa->tx_page_pool_min_kb < 0)
+			homa->tx_page_pool_min_kb = 0;
+		if (homa->unsched_bytes < 0)
+			homa->unsched_bytes = 0;
+		/* unsched_cutoffs:     no constraints */
+		if (homa->wmem_max < 1000)
+			homa->wmem_max = 1000;
+
 		/* Update any information that is dependent on sysctl values
 		 * (don't worry about which value changed, just refresh all
 		 * dependent information).
@@ -1955,14 +1907,51 @@ int homa_dointvec(const struct ctl_table *table, int write,
 }
 
 /**
+ * homa_sysctl_priority_map() - Handles sysctl ops on the priority map,
+ * validating write operations to ensure that priorities are valid.
+ * @table:    sysctl table describing value to be read or written.
+ * @write:    Nonzero means value is being written, 0 means read.
+ * @buffer:   Address in kernel space of the input/output data.
+ * @lenp:     Points to available space in buffer; must be modified to hold
+ *            number of bytes actually read or written.
+ * @ppos:     File pointer; must be incremented by number of bytes read
+ *            or written.
+ * Return: 0 for success, nonzero for error.
+ */
+int homa_sysctl_priority_map(const struct ctl_table *table, int write,
+			     void *buffer, size_t *lenp, loff_t *ppos)
+{
+	struct homa *homa = homa_net(current->nsproxy->net_ns)->homa;
+	int map[HOMA_MAX_PRIORITIES];
+	struct ctl_table table_copy;
+	int result, i;
+
+	memcpy(map, homa->priority_map, sizeof(map));
+	table_copy = *table;
+	table_copy.data = map;
+	result = proc_dointvec(&table_copy, write, buffer, lenp, ppos);
+	if (result != 0 || !write)
+		return result;
+	for (i = 0; i < HOMA_MAX_PRIORITIES; i++) {
+		if (map[i] < 0 || map[i] >= HOMA_MAX_PRIORITIES)
+			return -EINVAL;
+	}
+	for (i = 0; i < HOMA_MAX_PRIORITIES; i++)
+		WRITE_ONCE(homa->priority_map[i], map[i]);
+	return 0;
+}
+
+/**
  * homa_sysctl_softirq_cores() - This function is invoked to handle sysctl
  * requests for the "gen3_softirq_cores" target, which requires special
  * processing.
  * @table:    sysctl table describing value to be read or written.
  * @write:    Nonzero means value is being written, 0 means read.
- * @buffer:   Address in user space of the input/output data.
- * @lenp:     Not exactly sure.
- * @ppos:     Not exactly sure.
+ * @buffer:   Address in kernel space of the input/output data.
+ * @lenp:     Points to available space in buffer; must be modified to hold
+ *            number of bytes actually read or written.
+ * @ppos:     File pointer; must be incremented by number of bytes read
+ *            or written.
  *
  * Return: 0 for success, nonzero for error.
  */
@@ -1970,62 +1959,71 @@ int homa_sysctl_softirq_cores(const struct ctl_table *table, int write,
 			      void *buffer, size_t *lenp, loff_t *ppos)
 {
 	struct homa_offload_core *offload_core;
-	struct ctl_table table_copy;
-	int max_values, *values;
-	int result, i;
+	int i, err, out_len;
+	char *p;
 
-	max_values = (NUM_GEN3_SOFTIRQ_CORES + 1) * nr_cpu_ids;
-	values = kmalloc_array(max_values, sizeof(int), GFP_KERNEL_ACCOUNT);
-	if (!values)
-		return -ENOMEM;
+	if (*ppos != 0) {
+		*lenp = 0;
+		return 0;
+	}
 
-	table_copy = *table;
-	table_copy.data = values;
+	err = 0;
 	if (write) {
-		/* First value is core id, others are contents of its
-		 * gen3_softirq_cores.
+		/* Note: buffer is a temporary copy that we can modify. */
+
+		/* Each iteration of this loop scans the information for
+		 * one core.
 		 */
-		for (i = 0; i < max_values ; i++)
-			values[i] = -1;
-		table_copy.maxlen = max_values;
-		result = proc_dointvec(&table_copy, write, buffer, lenp, ppos);
-		if (result != 0)
-			goto done;
-		for (i = 0; i < max_values;
-				i += NUM_GEN3_SOFTIRQ_CORES + 1) {
-			int j;
+		p = buffer;
+		while (1) {
+			int core;
 
-			if (values[i] < 0)
-				break;
-			offload_core = &per_cpu(homa_offload_core, values[i]);
-			for (j = 0; j < NUM_GEN3_SOFTIRQ_CORES; j++)
-				offload_core->gen3_softirq_cores[j] =
-						values[i +  j + 1];
-		}
-	} else {
-		/* Read: return values from all of the cores. */
-		int *dst;
+			err = next_int_from_string(&p, &core);
+			if (err != 0)
+				goto write_done;
+			if (core >= nr_cpu_ids) {
+				err = -EINVAL;
+				goto write_done;
+			}
+			offload_core = &per_cpu(homa_offload_core, core);
 
-		table_copy.maxlen = 0;
-		dst = values;
-		for (i = 0; i < nr_cpu_ids; i++) {
-			int j;
+			for (i = 0; i < NUM_GEN3_SOFTIRQ_CORES; i++) {
+				int value;
 
-			*dst = i;
-			dst++;
-			table_copy.maxlen += sizeof(int);
-			offload_core = &per_cpu(homa_offload_core, i);
-			for (j = 0; j < NUM_GEN3_SOFTIRQ_CORES; j++) {
-				*dst = offload_core->gen3_softirq_cores[j];
-				dst++;
-				table_copy.maxlen += sizeof(int);
+				err = next_int_from_string(&p, &value);
+				if (err != 0)
+					goto write_done;
+				offload_core->gen3_softirq_cores[i] = value;
 			}
 		}
-		result = proc_dointvec(&table_copy, write, buffer, lenp, ppos);
+write_done:
+		if (p)
+			*lenp = p - (char *)buffer;
+		*ppos += *lenp;
+		return err == -ENOMSG ? 0 : err;
 	}
-done:
-	kfree(values);
-	return result;
+
+	/* Read: return values from all of the cores. */
+	if (*lenp == 0)
+		return 0;
+	p = buffer;
+	out_len = 0;
+	for (i = 0; i < nr_cpu_ids; i++) {
+		int j;
+
+		offload_core = &per_cpu(homa_offload_core, i);
+		if (i != 0)
+			out_len += scnprintf(p + out_len, *lenp - out_len, " ");
+		out_len += scnprintf(p + out_len, *lenp - out_len, "%d", i);
+		for (j = 0; j < NUM_GEN3_SOFTIRQ_CORES; j++)
+			out_len += scnprintf(p + out_len, *lenp - out_len,
+					     " %d",
+					     offload_core->gen3_softirq_cores[j]);
+	}
+	out_len += scnprintf(p + out_len, *lenp - out_len, "\n");
+	*lenp = out_len;
+	*ppos += *lenp;
+	return err;
 }
 #endif /* See strip.py */
 
@@ -2077,6 +2075,43 @@ int homa_timer_main(void *transport)
 	}
 	hrtimer_cancel(&hrtimer);
 	return 0;
+}
+
+/**
+ * homa_make_header_avl() - Invokes pskb_may_pull to make sure that all the
+ * Homa header information for a packet is in the linear part of the skb
+ * where it can be addressed using homa_header. Also verifies that the
+ * packet is long enough to contain a complete header for the Homa packet
+ * type.
+ * @skb:     Packet for which header is needed.
+ * Return:   True for success; false means pskb_may_pull failed, or the
+ *           packet didn't contain a complete header.
+ */
+bool homa_make_header_avl(struct sk_buff *skb)
+{
+	struct homa_common_hdr *h;
+	int header_offset;
+	int pull_length;
+	int header_avl;
+
+	header_offset = (u8 *)homa_header(skb) - skb->data;
+	pull_length = header_offset + HOMA_MAX_HEADER;
+	if (pull_length > skb->len)
+		pull_length = skb->len;
+	if (!pskb_may_pull(skb, pull_length)) {
+		UNIT_LOG("", "pskb discard");
+		return false;
+	}
+
+	header_avl = skb->len - header_offset;
+	h = homa_header(skb);
+	if (unlikely(header_avl < sizeof(struct homa_common_hdr) ||
+		     h->type < DATA || h->type > MAX_OP ||
+		     header_avl < header_lengths[h->type - DATA])) {
+		INC_METRIC(malformed_packets, 1);
+		return false;
+	}
+	return true;
 }
 
 #ifndef __UNIT_TEST__

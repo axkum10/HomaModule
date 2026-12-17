@@ -6,6 +6,7 @@
 #define _TEST_UTILS_H
 
 #include <netinet/in.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 #include <string>
@@ -33,7 +34,7 @@ union sockaddr_in_union {
  * sockaddr_size() - Return the number of bytes used by the argument.
  * @sa:     Pointer to either an IPv4 or an IPv6 address.
  */
-static inline uint32_t sockaddr_size(const struct SOCKADDR *sa)
+static inline uint32_t sockaddr_size(const struct sockaddr *sa)
 {
 	return (sa->sa_family == AF_INET) ? sizeof(struct sockaddr_in) :
 			sizeof(struct sockaddr_in6);
@@ -72,7 +73,9 @@ inline static uint64_t rdtsc(void)
  * needed to invoke sendmsg for Homa. This initializes for the common case;
  * callers may need to set some fields explicitly for less common cases.
  * @hdr:         msghdr argument to sendmsg: will be initialized here.
- * @args:        Homa's sendmsg arguments; will be initialized here.
+ * @args:        Homa's sendmsg arguments; will be initialized here. If the
+ *               message is a request, sendmsg will store the new RPC's id
+ *               in args->id.
  * @iov:         Describes outgoing message.
  * @iovcnt:      Number of entries in @iov.
  * @dest_addr:   Target for the message.
@@ -81,20 +84,21 @@ inline static uint64_t rdtsc(void)
 inline static void init_sendmsg_hdrs(struct msghdr *hdr,
 				     struct homa_sendmsg_args *args,
 		       		     struct iovec *iov, int iovcnt,
-				     const struct SOCKADDR *dest_addr,
+				     const struct sockaddr *dest_addr,
 				     __u32 addrlen)
 {
 	args->id = 0;
 	args->completion_cookie = 0;
+	args->id_out = (uintptr_t)&args->id;
 	args->flags = 0;
 	args->reserved = 0;
 
-	hdr->msg_name = (struct SOCKADDR *)dest_addr;
+	hdr->msg_name = (struct sockaddr *)dest_addr;
 	hdr->msg_namelen = addrlen;
 	hdr->msg_iov = iov;
 	hdr->msg_iovlen = iovcnt;
 	hdr->msg_control = args;
-	hdr->msg_controllen = 0;
+	hdr->msg_controllen = sizeof(*args);
 	hdr->msg_flags = 0;
 }
 
